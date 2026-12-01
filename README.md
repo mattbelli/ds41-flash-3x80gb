@@ -12,7 +12,7 @@ Every routed-expert layer runs on Tensor Cores (**0 `mul1` layers**):
 
 ## Headline Results
 
-Measured on **3× 80 GB CMP 170HX** (`sm_80`; 126 / 122 / 110 SMs; 2× PCIe Gen3 x16 + 1× Gen3 x4, P2P enabled) on an AMD EPYC 7V12 host:
+Measured on **3× 80 GB CMP 170HX** flashed/unlocked (`sm_80`; `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; 2× PCIe Gen3 x16 + 1× Gen3 x4, P2P enabled) on an AMD EPYC 7V12 host *(note: stock 74-SM / 170–180 W CMP 170HX cards will score lower in proportion to SM count and memory/core clocks)*:
 
 | Metric | Value | Notes |
 |---|---:|---|
@@ -20,7 +20,7 @@ Measured on **3× 80 GB CMP 170HX** (`sm_80`; 126 / 122 / 110 SMs; 2× PCIe Gen3
 | **Run-to-run repeatability** (A vs B) | **`+0.000000`** | Bit-exact (`DSV41_MXFP4_DET=1`) |
 | **HumanEval** (164 problems, greedy) | **`96.34%`** | `158/164` passed, `383.7 tok/s` aggregate |
 | **Decode 1 user** (MIA: structured / code / prose) | **`375.3 / 283.6 / 188.6 tok/s`** | Labbench 400-tok: **`376.3 / 352.9 / 190.7 tok/s`** |
-| **Decode 4 users** (MIA aggregate: struct / code / prose) | **`644.6 / 387.4 / 380.1 tok/s`** | Fair scheduler keeps decode smooth under 50K prefill |
+| **Decode 4 users** (MIA aggregate: struct / code / prose) | **`644.6 / 387.4 / 380.1 tok/s`** | Per-user median: **`183.5 / 138.8 / 103.9 tok/s`** |
 | **Prefill 50K cold** (median of 3) | **`2,000 tok/s`** | `1982 / 2000 / 2003 tok/s` |
 | **Mixed 1 decode + 50K prefill** (`mixtest`) | **`110.7 tok/s`** decode + **`658 tok/s`** read | Max pause `0.28 s`, `9000/9000` tokens, `0` Xids |
 | **KV cache capacity** | **`1,344,302 tokens`** | `2.56×` concurrency at full **524,288** context (`71.53 GiB` weights + `2.56 GiB` KV/card) |
@@ -35,7 +35,7 @@ git clone https://github.com/mattbelli/ds41-flash-3x80gb
 cd ds41-flash-3x80gb
 cp .env.example .env
 # Edit .env and set MODELS_DIR to a fast NVMe path with ~410 GiB free
-# (If the Hugging Face weights repo is private, also set HF_TOKEN in .env)
+# (Optional: set HF_TOKEN in .env for higher Hugging Face download rate limits)
 
 ./tools/download.sh     # ~396 GiB total: 33 A4NX shards + official FP8/7xMXFP4 + official Engram
 ./start.sh              # builds image on first run (~25-35 min), boots TP3 engine, waits for /health

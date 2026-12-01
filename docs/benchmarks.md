@@ -2,7 +2,7 @@
 
 All measurements below were collected on one host:
 - **CPU / RAM:** AMD EPYC 7V12 (64 cores, 1 NUMA node), 128 GB DDR4-3200
-- **GPUs:** 3× NVIDIA CMP 170HX unlocked/flashed to 80 GB (`sm_80`; 126 / 122 / 110 SMs; 2× PCIe Gen3 x16 + 1× Gen3 x4, P2P enabled)
+- **GPUs:** 3× NVIDIA CMP 170HX unlocked/flashed to 80 GB (`sm_80`; `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; 2× PCIe Gen3 x16 + 1× Gen3 x4, P2P enabled)
 - **Storage:** NVMe SSD holding both the hybrid checkpoint (`207.45 GiB`) and DeepSeek's Engram tables (`189 GiB`)
 
 ## 1. Quality (KL Divergence vs Official DeepSeek-V4.1-Flash API)
