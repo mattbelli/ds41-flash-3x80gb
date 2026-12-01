@@ -1,0 +1,10 @@
+.env
+cache/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.o
+*.log
+*.part
+.DS_Store
