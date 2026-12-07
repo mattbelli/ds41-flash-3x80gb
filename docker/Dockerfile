@@ -221,12 +221,17 @@ RUN set -eu; \
       ${SP}/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py \
       ${SP}/vllm/model_executor/layers/quantization/mxfp4.py /opt/dsv41-mxfp4-fast/dsv41_mxfp4_fast.py
 
-# 10. A4NX ext-mix kernels (2.5 / 3.0 / 2.5d3.0, keys 133/134/229, INT8 Tensor Core MoE for sm_80 TP3)
+# 10. A4NX (codebook 4, keys 133/134/229) + FITQ 1.0 SyAv (codebook 5, keys 261/262/357) INT8 TC MoE kernels for sm_80 TP3
 COPY patches/a4nx/ /opt/a4nx-ds41/
 RUN set -eu; \
+    python3 /opt/a4nx-ds41/patch_moe_prefill_fitq.py /opt/a4nx-ds41/csrc/moe_prefill.cu /opt/a4nx-ds41/csrc/moe_prefill.cu; \
     MAX_JOBS=${MAX_JOBS} python3 /opt/a4nx-ds41/build_a4nx.py --out /opt/a4nx-ds41/lib --build-dir /tmp/a4nx-build; \
     rm -rf /tmp/a4nx-build; \
     python3 /opt/a4nx-ds41/patch_exl3_a4nx.py ${SP}/vllm_exl3/exl3.py; \
+    python3 /opt/a4nx-ds41/patch_exl3_fitq.py ${SP}/vllm_exl3/exl3.py; \
+    grep -q '1179210833' ${SP}/vllm_exl3/exl3.py; \
+    grep -q '(48, 48, 48): 262' /opt/a4nx-ds41/a4nx_hook.py; \
+    grep -q '(40, 40, 48): 357' /opt/a4nx-ds41/a4nx_hook.py; \
     python3 -m py_compile /opt/a4nx-ds41/a4nx_hook.py /opt/a4nx-ds41/det_align.py ${SP}/vllm_exl3/exl3.py; \
     mkdir -p /tmp/cudastub && ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cudastub/libcuda.so.1; \
     LD_LIBRARY_PATH=/tmp/cudastub:${LD_LIBRARY_PATH:-} CUDA_VISIBLE_DEVICES= python3 -c \
@@ -234,5 +239,5 @@ RUN set -eu; \
        torch.ops.load_library('/opt/a4nx-ds41/lib/_a4nx_ds41_C.so'); \
        torch.ops.load_library('/opt/dsv41-mxfp4-fast/_dsv41_mxfp4_fast_C.abi3.so'); \
        torch.ops.load_library('/opt/mxfix/_mxfix_C.so'); \
-       print('ALL 3 CUSTOM CUDA EXTENSIONS LOADED OK')"; \
+       print('ALL 3 CUSTOM CUDA EXTENSIONS (A4NX+FITQ, MXFP4-FAST, MXFIX) LOADED OK')"; \
     rm -rf /tmp/cudastub

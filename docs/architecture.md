@@ -1,6 +1,6 @@
 # Architecture & Engineering Notes (`ds41-flash-3x80gb`)
 
-This document explains each engineering layer stacked on top of `GNmac-lab/deepseek-v41-flash-1017-cmp170hx` (`cad5cc6`) to reach **KL 0.0378** and **375 / 284 / 189 tok/s** (1u MIA) in **TP3** on three 80 GB CMP 170HX cards.
+This document explains each engineering layer stacked on top of `GNmac-lab/deepseek-v41-flash-1017-cmp170hx` (`cad5cc6`) to reach **KL 0.0325** (`-13.9%` vs v1 A4NX, `-18.2%` excess NLL reduction) and **375 / 278 / 185 tok/s** (1u MIA) in **TP3** on three 80 GB CMP 170HX cards at **zero extra VRAM**.
 
 ## 1. Why TP3 on 3× 80 GB (and how 3-way sharding works)
 
@@ -11,15 +11,16 @@ DeepSeek-V4.1-Flash has 64 attention heads across 8 output groups, a 129,280-tok
 - **3-rank PCIe IPC true-ring all-reduce (`ar3/`):** adds 3-rank kernels (`DSV41_TP3_IPC=1`) to FlashInfer's PCIe IPC all-reduce. Measured on our host (2× Gen3 x16 + 1× Gen3 x4): `9.72 µs` (1 row), `21.63 µs` (4 rows), `29.14 µs` (6 rows) — **3×–4× faster than 3-rank NCCL** (`37–83 µs`).
 - **3-rank copy-engine owner-sum (`ce3/`, `opt1/`):** overlaps prefill TP all-reduces with compute (`DSV41_CE3=1`, `DSV41_CE_MEDIUM=1`, `DSV41_SPLIT_MIN_ROWS=256`).
 
-## 2. All-Tensor-Core Mixed Weight Pack (`r1-all-tc`)
+## 2. All-Tensor-Core Mixed Weight Pack (`r1-fitq33`, v2 FITQ 1.0 `SyAv` + v1 A4NX Compatible)
 
 Rather than quantizing all 40 layers uniformly (which either wastes VRAM on insensitive layers or crushes KL on sensitive middle layers), we allocated our ~214 GiB GPU weight budget by measured layer sensitivity:
 
-1. **7 Native MXFP4 layers (`L9, 24, 25, 26, 28, 29, 35`):** exact original `E2M1 + E8M0` weights (`4.25 bpw`, zero re-quantization loss). Earlier pilots showed layers 25–26 alone were worth `−0.0033 KL`; expanding to the top 7 sensitive layers dropped full-model KL to **`0.0378`** (prose KL `0.0936`).
-2. **6 Uniform A4NX `3.0` layers (`L22, 27, 36, 37, 38, 39`):** full `3.0 bpw` across `w1`, `w3`, and `w2` (`key 134`).
-3. **27 Split-projection A4NX `2.5d3.0` layers (`L0–8, 10–21, 23, 30–34`):** `2.5 bpw` on gate (`w1`) and up (`w3`), **`3.0 bpw` on down (`w2`)** (`2.67 bpw` effective).
-   - **Why split-projection works so well:** in SwiGLU MoE experts, the down projection (`w2`, shape `2304 × 5120`) directly writes into the residual stream and dominates whole-expert output error. Giving `w2` the extra half-bit cuts Layer 2 down-projection error by ~25% (`0.159 → 0.119`) and whole-expert error from `0.197 → 0.167` for only `+0.17 bpw`.
-   - **Zero new GEMMs (`patches/a4nx/`, key `229`):** `Family<5120, 768, 5, 10, 64|8, 4, 6>` adds an optional `DownBitsX2` template parameter to Alex Brandes's `moe_prefill.cu`. Gate/up run the existing 2.5 bpw INT8 Tensor Core GEMM; down runs the existing 3.0 bpw GEMM. All 20 new kernels compile for `sm_80` with **0 spill bytes**.
+1. **7 Native MXFP4 layers (`L9, 24, 25, 26, 28, 29, 35`):** exact original `E2M1 + E8M0` weights (`4.25 bpw`, zero re-quantization loss). Earlier pilots showed layers 25–26 alone were worth `−0.0033 KL`; expanding to the top 7 sensitive layers dropped v1 A4NX KL to `0.0378`.
+2. **6 Uniform FITQ 1.0 `SyAv` `t3` (`3.0 bpw`) layers (`L22, 27, 36, 37, 38, 39`):** full `3.0 bpw` (`kS=12`, `keep=128`) across `w1`, `w3`, and `w2` (`key 262`, `Codebook=5`). Converting just these 6 layers from A4NX → FITQ cut full-model KL by `−5.1%` (`0.0378 → 0.0358`, `−0.000322` KL/layer).
+3. **27 Split-projection FITQ 1.0 `SyAv` `t2p5dt3` (`2.5d3.0`) layers (`L0–8, 10–21, 23, 30–34`):** `2.5 bpw` (`t2p5`, `kS=10`, `keep=512`) on gate (`w1`) and up (`w3`), **`3.0 bpw` (`t3`, `kS=12`, `keep=128`) on down (`w2`)** (`2.67 bpw` effective, `key 357`, `Codebook=5`).
+   - **Why split-projection works so well:** in SwiGLU MoE experts, the down projection (`w2`, shape `2304 × 5120`) directly writes into the residual stream and dominates whole-expert output error. Giving `w2` the extra half-bit cuts down-projection error by ~25% for only `+0.17 bpw`.
+   - **Why FITQ 1.0 `SyAv` + two-sided Fisher `H_out` beats A4NX at strictly equal bytes:** prior equal-byte codec swaps on DeepSeek-V4.1 left KL unchanged (`+0.0000`) because unweighted L2 minimization spends trellis bits equally across low- and high-importance output channels. Combining FITQ 1.0's `L=32` tail-biting `SyAv` codebook with two-sided block-diagonal Fisher `H_out` and routed-blend `H_in` shifted error off high-Fisher logit directions: every single `2.5d3.0` wave added a linear `−0.000123` to `−0.000125` KL/layer right down to Layer 0, dropping full-model KL from **`0.0378 → 0.0325` (`−13.9%`)** and excess NLL from **`0.0368 → 0.0301` (`−18.2%`)** at **+0.000 MiB** VRAM!
+   - **Zero-VRAM `svh` sign-bit packing & unified kernel (`patches/a4nx/patch_moe_prefill_fitq.py`):** `Codebook=5` runs alongside `Codebook=4` (A4NX keys `133/134/229`) inside `_a4nx_ds41_C.so` (dispatched per-layer via int32 marker `0x46495451 = 1179210833` vs `0x83DCD12D = -2082680531`). Linear INT8 operand packing (`store8_i8_fitq`) feeds `m16n8k32` directly without byte swizzling; `svh[col] = copysign(fp16(s_row[col]), out_signs[col])` packs both the pre-H128 scale magnitude `|svh|` and the post-H128 sign flip `sign(svh)` into the existing FP16 `svh` tensor (0 extra tensors, 0 extra VRAM). All **88/88** served FITQ `cb=5` `sm_80` kernels compile with **0 spill bytes** (`<= 128` regs). Decode step latency is identical (`15.88 ms/step`); compute-bound 50K cold prefill trades `−5.4%` (`2,000 → 1,892 tok/s`) for the extra `SyAv` dequant ALU (`(r1 & 0x87878787)*0x11 + r1`).
 
 ## 3. Deterministic & Fast MXFP4 (`mxfix/` + `opt3/mxfp4fast/`)
 
