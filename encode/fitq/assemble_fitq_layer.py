@@ -36,6 +36,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--code", default="t3", choices=["t2p5", "t3"], help="gate/up (w1/w3) FITQ SyAv code")
     ap.add_argument("--code-down", default=None, choices=["t2p5", "t3"], help="down (w2) code (default: same as --code)")
     ap.add_argument("--blocks", default=None, help="directory containing eNNN-MMM.safetensors + .json")
+    ap.add_argument("--reuse-down", default=None, help="optional existing FITQ shard (e.g. Lxx-fitq-t2p5dt3.safetensors) supplying verified w2.* tensors for --gate-up-only blocks")
     ap.add_argument("--fixture", action="store_true", help="write sparse CPU ctest fixture (markers only)")
     ap.add_argument("--out", required=True)
     return ap.parse_args()
@@ -85,6 +86,7 @@ def main() -> None:
         "fixture": bool(A.fixture),
         "blocks": [],
         "blocks_dir": os.path.abspath(A.blocks) if A.blocks else None,
+        "reuse_down": os.path.abspath(A.reuse_down) if A.reuse_down else None,
     }
 
     if not A.fixture:
@@ -117,6 +119,36 @@ def main() -> None:
                 if v["dtype"] != dt or v["shape"] != shape:
                     sys.exit(f"{p}: {k} {v['dtype']} {v['shape']} != expected {dt} {shape}")
                 src[key] = (p, base + v["data_offsets"][0], v["data_offsets"][1] - v["data_offsets"][0])
+        if A.reuse_down:
+            if not os.path.isfile(A.reuse_down):
+                sys.exit(f"--reuse-down file not found: {A.reuse_down}")
+            rbase, rh = read_header(A.reuse_down)
+            reused_w2 = 0
+            with open(A.reuse_down, "rb") as rf:
+                for k, v in rh.items():
+                    if k == "__metadata__":
+                        continue
+                    parts = k.split(".")
+                    if len(parts) != 7 or parts[0] != "layers" or int(parts[1]) != L:
+                        continue
+                    key = (int(parts[4]), parts[5], parts[6])
+                    if key[1] != "w2":
+                        continue
+                    if key in src:
+                        sys.exit(f"duplicate w2 tensor {k} in both --blocks and --reuse-down")
+                    dt, shape = spec(key[1], key[2])
+                    if v["dtype"] != dt or v["shape"] != shape:
+                        sys.exit(f"--reuse-down {A.reuse_down}: {k} {v['dtype']} {v['shape']} != expected {dt} {shape}")
+                    off0 = rbase + v["data_offsets"][0]
+                    sz = v["data_offsets"][1] - v["data_offsets"][0]
+                    if key[2] == "a4nx":
+                        rf.seek(off0)
+                        if rf.read(sz) != FITQ_MARKER_BYTES:
+                            sys.exit(f"--reuse-down {A.reuse_down}: {k} does not carry FITQ marker")
+                    src[key] = (A.reuse_down, off0, sz)
+                    reused_w2 += 1
+            if reused_w2 != EXPERTS * 4:
+                sys.exit(f"--reuse-down {A.reuse_down}: expected {EXPERTS * 4} w2 tensors for L{L}, found {reused_w2}")
         missing = [k for k in keys if k not in src]
         if missing or len(src) != len(keys):
             sys.exit(f"layer {L}: {len(missing)} tensors missing (first {missing[:3]}), {len(src)} found")

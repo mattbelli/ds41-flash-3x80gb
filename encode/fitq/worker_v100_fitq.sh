@@ -46,6 +46,18 @@ claim_next() {
   echo "$chosen"
 }
 
+can_reuse_down() {
+  local L=$1 CGU=$2 CDN=$3
+  local LL=$(printf %02d "$L")
+  if [ "$CGU" = "t3" ] && [ "$CDN" = "t3" ] \
+     && [ -s "$ROOT/shards/L${LL}-fitq-t2p5dt3.safetensors" ] \
+     && [ -s "$ROOT/blocks/L${LL}-fitq-t2p5dt3/CHECK.json" ]; then
+    python3 -c "import json,sys; d=json.load(open('$ROOT/blocks/L${LL}-fitq-t2p5dt3/CHECK.json')); sys.exit(0 if d.get('verdict')=='PASS' and d.get('code_down')=='t3' else 1)"
+    return $?
+  fi
+  return 1
+}
+
 log "v100 worker starting on v100 GPU $GPU (mem=$MEM, queue=$QUEUE)"
 ssh -o BatchMode=yes v100 "mkdir -p ~/fitq-pilot/data/mxfp4 ~/fitq-pilot/data/hin ~/fitq-pilot/data/hout ~/fitq-pilot/data/ho ~/fitq-pilot/blocks ~/fitq-pilot/runs"
 rsync -a "$ROOT/encode_fitq_layer.py" "v100:fitq-pilot/encode_fitq_layer.py"
@@ -72,15 +84,18 @@ while [ ! -e "$ROOT/STOP" ]; do
     exit 1
   fi
 
-  log "CLAIMED L${LL}-fitq-${TAG}; syncing mxfp4 + hin + experts-hout + ho to v100..."
+  log "CLAIMED L${LL}-fitq-${TAG}; syncing mxfp4 + hin + experts-hout to v100..."
+  HO_ARG=""
   if ! (rsync -a "$SRC" "v100:fitq-pilot/data/mxfp4/$SRC_BASE" && \
         rsync -a "$ROOT/hin/L${LL}/" "v100:fitq-pilot/data/hin/L${LL}/" && \
-        rsync -a "$HOUT_EX" "v100:fitq-pilot/data/hout/experts-L${LL}.pt" && \
-        rsync -a "$CAP_HO/X_L${LL}_ho.npy" "v100:fitq-pilot/data/ho/X_L${LL}_ho.npy"); then
+        rsync -a "$HOUT_EX" "v100:fitq-pilot/data/hout/experts-L${LL}.pt"); then
     log "ERROR rsyncing inputs for L${LL}-fitq-${TAG} (releasing claim)"
     rm -f "$CLAIM"
     sleep 30
     continue
+  fi
+  if [ -s "$CAP_HO/X_L${LL}_ho.npy" ]; then
+    rsync -a "$CAP_HO/X_L${LL}_ho.npy" "v100:fitq-pilot/data/ho/X_L${LL}_ho.npy" && HO_ARG="--ho-x /fp/data/ho/X_L${LL}_ho.npy" || true
   fi
 
   if ls "$BDIR"/e*.json >/dev/null 2>&1; then
@@ -89,8 +104,15 @@ while [ ! -e "$ROOT/STOP" ]; do
 
   NAME="fitq-gpu${GPU}-L${LL}"
   CHUNK="${EXPERT_CHUNK:-16}"
+  GU_ONLY=0
+  GU_ARG=""
   SKIP_HO_ARG="${SKIP_HO_EVAL:+--skip-ho-eval}"
-  log "Launching a4nx-v100:enc for L${LL}-fitq-${TAG} on v100 GPU $GPU (sm_70, --expert-chunk $CHUNK)..."
+  if can_reuse_down "$L" "$CGU" "$CDN"; then
+    GU_ONLY=1
+    GU_ARG="--gate-up-only"
+    SKIP_HO_ARG="--skip-ho-eval"
+  fi
+  log "Launching a4nx-v100:enc for L${LL}-fitq-${TAG} on v100 GPU $GPU (sm_70, --expert-chunk $CHUNK, gate_up_only=$GU_ONLY)..."
 
   if ! ssh -o BatchMode=yes v100 "
     set -euo pipefail
@@ -113,7 +135,7 @@ while [ ! -e "$ROOT/STOP" ]; do
         --code '$CGU' --code-down '$CDN' \
         --effort '${EFFORT_GU:-1x}' --effort-down '${EFFORT_DN:-1x}' \
         --expert-chunk $CHUNK \
-        --ho-x '/fp/data/ho/X_L${LL}_ho.npy' $SKIP_HO_ARG
+        $HO_ARG $SKIP_HO_ARG $GU_ARG
   " >> "$LOG" 2>&1; then
     log "ERROR encoding L${LL}-fitq-${TAG} on v100 GPU $GPU (pulling partial blocks & releasing claim)"
     rsync -a "v100:fitq-pilot/blocks/L${LL}-fitq-${TAG}/" "$BDIR/" 2>/dev/null || true
@@ -134,10 +156,19 @@ while [ ! -e "$ROOT/STOP" ]; do
   REF_CHK="/home/mbelli/ds41-opt4/blocks/L${LL}-${A4_TAG}/CHECK.json"
   REF_ARG=""
   [ -s "$REF_CHK" ] && REF_ARG="--ref-a4nx-check $REF_CHK"
-  if python3 "$ROOT/check_fitq_layer.py" --blocks "$BDIR" $REF_ARG --write >> "$LOG" 2>&1; then
+  REUSE_CHK=""
+  REUSE_ASM=""
+  if [ "$GU_ONLY" = "1" ]; then
+    REUSE_CHK="--reuse-down-blocks $ROOT/blocks/L${LL}-fitq-t2p5dt3"
+    REUSE_ASM="--reuse-down $ROOT/shards/L${LL}-fitq-t2p5dt3.safetensors"
+  fi
+  if python3 "$ROOT/check_fitq_layer.py" --blocks "$BDIR" $REF_ARG $REUSE_CHK --write >> "$LOG" 2>&1; then
     python3 "$ROOT/assemble_fitq_layer.py" \
       --layer "$L" --code "$CGU" --code-down "$CDN" \
-      --blocks "$BDIR" --out "$SHARD" >> "$LOG" 2>&1
+      --blocks "$BDIR" $REUSE_ASM --out "$SHARD" >> "$LOG" 2>&1
+    # Prune redundant local block safetensors (keep e*-*.json + CHECK.json)
+    python3 -c "from pathlib import Path; [p.unlink() for p in Path('$BDIR').glob('e*-*.safetensors')]"
+    rm -f "$CLAIM"
     log "DONE L${LL}-fitq-${TAG}: CHECK PASS + assembled $(basename "$SHARD"); pruning v100 temp files"
     ssh -o BatchMode=yes v100 "python3 -c \"
 import pathlib, shutil

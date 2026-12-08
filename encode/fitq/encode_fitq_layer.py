@@ -230,15 +230,17 @@ def decode_mxfp4_matrix(weight_i8: torch.Tensor, scale_e8m0: torch.Tensor, devic
     return torch.from_numpy(np.ascontiguousarray(v.reshape(N, 2 * H)))
 
 
-def load_block_mxfp4_raw(sf, layer: int, es: list[int]) -> list[tuple[torch.Tensor, ...]]:
+def load_block_mxfp4_raw(sf, layer: int, es: list[int], need_down: bool = True) -> list[tuple[torch.Tensor | None, ...]]:
     """Load only compact raw MXFP4 bytes (~283 MB for 16 experts vs 2.1 GiB fp32) from safetensors."""
     raw_list = []
     for e in es:
         pfx = f"layers.{layer}.ffn.experts.{e}"
+        w2_w = sf.get_tensor(f"{pfx}.w2.weight") if need_down else None
+        w2_s = sf.get_tensor(f"{pfx}.w2.scale") if need_down else None
         raw_list.append((
             sf.get_tensor(f"{pfx}.w1.weight"), sf.get_tensor(f"{pfx}.w1.scale"),
             sf.get_tensor(f"{pfx}.w3.weight"), sf.get_tensor(f"{pfx}.w3.scale"),
-            sf.get_tensor(f"{pfx}.w2.weight"), sf.get_tensor(f"{pfx}.w2.scale"),
+            w2_w, w2_s,
         ))
     return raw_list
 
@@ -345,7 +347,7 @@ class _HinRouteCache:
 @torch.no_grad()
 def tap_block_streaming(
     call_files: list[str],
-    gu_dev: torch.Tensor,
+    gu_dev: torch.Tensor | None,
     es: list[int],
     dev: torch.device,
     *,
@@ -353,6 +355,7 @@ def tap_block_streaming(
     use_out_dtype: bool,
     compute_dtype: torch.dtype,
     route_cache: _HinRouteCache | None = None,
+    need_down: bool = True,
 ) -> dict:
     """Memory-bounded exact equivalent of `fitq.convert.capture.ExpertTap` over a 16-expert block.
 
@@ -360,12 +363,13 @@ def tap_block_streaming(
     and caches compact per-chunk routing tables (< 20 MB RAM) across blocks.
     On sm_70 (V100), uses FP16 Tensor Core F.linear + zero-copy FP16->FP32 cublasGemmEx Gram with an automatic
     per-chunk overflow guard falling back to FP32 if max|x| > 32768.
+    When need_down=False (--gate-up-only), skips gu_dev SwiGLU forward and Rd/Ad accumulation cleanly.
     """
     E_blk = len(es)
     D, I = HIDDEN, INTER
     R = torch.zeros(E_blk, D, D, device=dev, dtype=torch.float64)
-    Rd = torch.zeros(E_blk, I, I, device=dev, dtype=torch.float64)
-    Ad = torch.zeros(E_blk, I, I, device=dev, dtype=torch.float64)
+    Rd = torch.zeros(E_blk, I, I, device=dev, dtype=torch.float64) if need_down else None
+    Ad = torch.zeros(E_blk, I, I, device=dev, dtype=torch.float64) if need_down else None
     Hall = None if cached_hall is not None else torch.zeros(D, D, device=dev, dtype=torch.float64)
     gsum = torch.zeros(E_blk, device=dev, dtype=torch.float64)
     n_cnt = torch.zeros(E_blk, device=dev, dtype=torch.long)
@@ -392,9 +396,10 @@ def tap_block_streaming(
                 x_max = float(x_cpu.abs().max())
                 if not math.isfinite(x_max) or x_max > 32768.0:
                     chunk_dtype = torch.float32
-                    if gu_dev_f32 is None:
-                        gu_dev_f32 = gu_dev.float()
-                    gu_cur = gu_dev_f32
+                    if need_down and gu_dev is not None:
+                        if gu_dev_f32 is None:
+                            gu_dev_f32 = gu_dev.float()
+                        gu_cur = gu_dev_f32
 
             x = x_cpu.to(device=dev, dtype=chunk_dtype, non_blocking=True)
             del x_cpu
@@ -413,11 +418,12 @@ def tap_block_streaming(
                     R[j] += _gram_compat(x[tk].float() * sw, use_out_dtype).double()
                     gsum[j] += we.sum().double()
                     n_cnt[j] += c
-                gu_out = F.linear(x, gu_cur[j])
-                a = apply_clamped_swiglu(gu_out, SWIGLU_LIMIT)
-                Ad[j] += _gram_compat(a, use_out_dtype).double()
-                if c:
-                    Rd[j] += _gram_compat(a[tk].float() * sw, use_out_dtype).double()
+                if need_down:
+                    gu_out = F.linear(x, gu_cur[j])
+                    a = apply_clamped_swiglu(gu_out, SWIGLU_LIMIT)
+                    Ad[j] += _gram_compat(a, use_out_dtype).double()
+                    if c:
+                        Rd[j] += _gram_compat(a[tk].float() * sw, use_out_dtype).double()
             del x
 
     if gu_dev_f32 is not None:
@@ -427,8 +433,8 @@ def tap_block_streaming(
     return {
         "Hall": hall_out,
         "R": (R / N_div).float(),
-        "Rd": (Rd / N_div).float(),
-        "Ad": (Ad / N_div).float(),
+        "Rd": (Rd / N_div).float() if Rd is not None else None,
+        "Ad": (Ad / N_div).float() if Ad is not None else None,
         "gbar": (gsum / N_div).float(),
         "n": n_cnt.cpu(),
         "ntok": N_tok,
@@ -778,6 +784,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--out", help="output block directory (e.g. blocks/L22-fitq-t3)")
     ap.add_argument("--code", default="t3", choices=["t2p5", "t3"], help="gate/up FITQ SyAv code (default t3)")
     ap.add_argument("--code-down", default=None, choices=["t2p5", "t3"], help="down FITQ SyAv code (default same as --code)")
+    ap.add_argument("--gate-up-only", action="store_true", help="encode ONLY w1/w3 (gate/up), skipping tap SwiGLU/Rd/Ad and w2 (for bit-exact reuse of existing t3 w2)")
     ap.add_argument("--effort", default="1x", help="FITQ effort for gate/up (default 1x: keep=128 for t3, keep=512 for t2p5)")
     ap.add_argument("--effort-down", default=None, help="optional FITQ effort for down proj (default: 1x)")
     ap.add_argument("--block-size", type=int, default=16, help="experts per saved resumable block (default 16)")
@@ -848,8 +855,9 @@ def main() -> None:
     hx_raw = torch.load(A.hout, map_location="cpu", weights_only=False)
     hx = hx_raw["experts"] if isinstance(hx_raw, dict) and "experts" in hx_raw else hx_raw
     del hx_raw
-    assert all(k in hx for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n", "ntok")), f"incomplete hout keys: {list(hx)}"
-    log(f"H_out loaded: ntok={hx['ntok']}, min_n={int(hx['n'].min())}, med_n={int(hx['n'].median())}")
+    req_hx = ("Rg", "Ru", "gsum", "n", "ntok") if A.gate_up_only else ("Rg", "Ru", "Rd", "Ad", "gsum", "n", "ntok")
+    assert all(k in hx for k in req_hx), f"incomplete hout keys: {list(hx)}"
+    log(f"H_out loaded: ntok={hx['ntok']}, min_n={int(hx['n'].min())}, med_n={int(hx['n'].median())}, gate_up_only={A.gate_up_only}")
 
     effort_dn = A.effort_down or "1x"
     c_gu = CodeChoice(code_gu, A.effort)
@@ -892,11 +900,13 @@ def main() -> None:
         tb = time.time()
         t_tap = t_chol_gu = t_round_gu = t_round_dn = t_ho_eval = 0.0
         # 0. Load compact raw MXFP4 bytes (~283 MB) and decode gate_up directly on GPU in tap_dtype (~0.03s)
-        raw_blk = load_block_mxfp4_raw(sf_mxfp4, L, es_blk)
-        gu_tap = torch.empty((len(es_blk), 2 * INTER, HIDDEN), device=dev, dtype=tap_dtype)
-        for bi, (w1_w, w1_s, w3_w, w3_s, _, _) in enumerate(raw_blk):
-            gu_tap[bi, :INTER] = decode_mxfp4_matrix(w1_w, w1_s, device=dev).to(tap_dtype)
-            gu_tap[bi, INTER:] = decode_mxfp4_matrix(w3_w, w3_s, device=dev).to(tap_dtype)
+        raw_blk = load_block_mxfp4_raw(sf_mxfp4, L, es_blk, need_down=(not A.gate_up_only))
+        gu_tap = None
+        if not A.gate_up_only:
+            gu_tap = torch.empty((len(es_blk), 2 * INTER, HIDDEN), device=dev, dtype=tap_dtype)
+            for bi, (w1_w, w1_s, w3_w, w3_s, _, _) in enumerate(raw_blk):
+                gu_tap[bi, :INTER] = decode_mxfp4_matrix(w1_w, w1_s, device=dev).to(tap_dtype)
+                gu_tap[bi, INTER:] = decode_mxfp4_matrix(w3_w, w3_s, device=dev).to(tap_dtype)
 
         # 1. Exact routed-blend H_in tap for this 16-expert block
         t_s = time.perf_counter()
@@ -909,6 +919,7 @@ def main() -> None:
             use_out_dtype=use_out_dtype,
             compute_dtype=tap_dtype,
             route_cache=route_cache,
+            need_down=(not A.gate_up_only),
         )
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
@@ -933,15 +944,19 @@ def main() -> None:
             es_sub = [es_blk[i] for i in pos_sub]
 
             # --- Phase A: Prepare down H_in rotated Hessians (small: 2304x2304) ---
-            Hq_dn, _ = fq_cap.expert_hessians(eres, pos_sub, True, A.moe_eps, covN, dev, mode="blend")
-            U_dn_list = [rots.get(f"{rk}.in.ffn.experts.{e}.down", INTER) for e in es_sub]
-            Hr_dn_list = [fast_rotate_hessian(Hq_dn[loc_i], U_dn_list[loc_i]) for loc_i in range(len(es_sub))]
-            nm_dn_list = [f"L{L}.e{e}.down" for e in es_sub]
             dn_chol_pool = None
             dn_chol_fut = None
-            Hr_dn_cpu = [h.cpu() for h in Hr_dn_list] if low_fp64 else None
-            # Keep Hq_dn only if needed; actually we compute proxy_dn directly in rotated basis on Hr_dn!
-            del Hq_dn
+            U_dn_list: list = []
+            Hr_dn_list: list = []
+            nm_dn_list: list = []
+            Hr_dn_cpu = None
+            if not A.gate_up_only:
+                Hq_dn, _ = fq_cap.expert_hessians(eres, pos_sub, True, A.moe_eps, covN, dev, mode="blend")
+                U_dn_list = [rots.get(f"{rk}.in.ffn.experts.{e}.down", INTER) for e in es_sub]
+                Hr_dn_list = [fast_rotate_hessian(Hq_dn[loc_i], U_dn_list[loc_i]) for loc_i in range(len(es_sub))]
+                nm_dn_list = [f"L{L}.e{e}.down" for e in es_sub]
+                Hr_dn_cpu = [h.cpu() for h in Hr_dn_list] if low_fp64 else None
+                del Hq_dn
 
             # --- Phase B: gate_up [4608, 5120] ---
             Hq_gu, _ = fq_cap.expert_hessians(eres, pos_sub, False, A.moe_eps, covN, dev, mode="blend")
@@ -984,8 +999,9 @@ def main() -> None:
                     torch.cuda.synchronize(dev)
                 t_chol_gu += time.perf_counter() - t_s
                 # Launch down-proj CPU Cholesky AFTER chol_gu finishes (zero CPU contention, 100% hidden behind 125s GPU Viterbi!)
-                dn_chol_pool = ThreadPoolExecutor(max_workers=1)
-                dn_chol_fut = dn_chol_pool.submit(_precompute_hinv_cpu_batch, Hr_dn_cpu, nm_dn_list, A.damp, chol_bg_threads)
+                if not A.gate_up_only:
+                    dn_chol_pool = ThreadPoolExecutor(max_workers=1)
+                    dn_chol_fut = dn_chol_pool.submit(_precompute_hinv_cpu_batch, Hr_dn_cpu, nm_dn_list, A.damp, chol_bg_threads)
                 del Hr_dn_cpu
             del Hr_gu_list, nm_gu_list
 
@@ -1057,6 +1073,25 @@ def main() -> None:
 
             del items_gu, aux_gu, res_gu
             torch.cuda.empty_cache()
+
+            if A.gate_up_only:
+                for e in es_sub:
+                    st_e = gu_stats_tmp[e]
+                    block_stats[str(e)] = {
+                        "n_routed": st_e["n_routed"],
+                        "proxy_gu": st_e["proxy_gu"],
+                        "proxy2_gu": st_e["proxy2_gu"],
+                        "sec_gu": st_e["sec_gu"],
+                    }
+                    if e in ho_gu_cache:
+                        m1, m3, _, _ = ho_gu_cache.pop(e)
+                        block_checks[str(e)] = {
+                            "w1": m1,
+                            "w3": m3,
+                            "routed_rows": st_e["n_routed"],
+                        }
+                del ho_gu_cache, gu_stats_tmp
+                continue
 
             # --- Phase C: down [5120, 2304] ---
             pre_dn = dn_chol_fut.result() if dn_chol_fut is not None else None
@@ -1173,6 +1208,7 @@ def main() -> None:
             "format": "fitq-syav-1.0",
             "code_gu": code_gu,
             "code_down": code_dn,
+            "gate_up_only": bool(A.gate_up_only),
             "effort": A.effort,
             "tag": tag,
             "experts": [es_blk[0], es_blk[-1]],

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch DeepSeek-V4.1-Flash-1017 R1 (All-TC: 7 MXFP4 + 33 A4NX, 0 mul1) in TP3 on 3x 80 GB CMP 170HX.
+# Launch DeepSeek-V4.1-Flash-1017 (FITQ 1.0 SyAv / legacy A4NX, 0 mul1) in TP3 on 3x 80 GB CMP 170HX.
 # Prefer ./start.sh, which builds the image if needed and waits for /health.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -74,7 +74,7 @@ COMMON_ENV=(
   -e VLLM_EXL3_MOE_TP_ALIGN=128 -e VLLM_EXL3_MOE_TP_ROTATE=1
   -e NCCL_CUMEM_ENABLE=0 -e NCCL_CUMEM_HOST_ENABLE=0 "${P2P_ENV[@]}"
   -e DSV41_ENGRAM_STORAGE=ssd -e DSV41_ENGRAM_DIR="$ENGRAM"
-  -e DSV41_EXPERTS_ONLY_FILES_RE='^a4nx-L[0-9]+\.safetensors$'
+  -e DSV41_EXPERTS_ONLY_FILES_RE='^(a4nx|fitq)-L[0-9]+\.safetensors$'
   -e TORCH_CUDA_ARCH_LIST=8.0 -e TORCHINDUCTOR_CACHE_DIR=/root/.cache/inductor
   -e VLLM_DSV41_DECODE_SPLITK=1 -e DSV41_SHARED_HEAVY_BLOCKS=1 -e DSV41_DRAFT_HEAD_FP8=1
   -e DSV41_PREFILL_CHUNK_REQS=1 -e DSV41_INDEXER_BUF_MULT=4

@@ -10,7 +10,7 @@ CPUS=${2:-$((GPU*16))-$((GPU*16+15))}
 ROOT=/home/mbelli/cmp-llm-lab/fitq-pilot
 FITQ=/home/mbelli/cmp-llm-lab/fitq-upstream
 QUEUE=${QUEUE:-$ROOT/queue_pilot6.txt}
-IMAGE=${IMAGE:-ds41-cmp170hx:tp3-opt4}
+IMAGE=${IMAGE:-ds41-cmp170hx:tp3-opt4-fitq1}
 CAP_HO=/home/mbelli/a4nx-ds41/capture/runs/20261124T230143-window/cap
 LOG="$ROOT/logs/cmp-gpu${GPU}.log"
 mkdir -p "$ROOT/logs" "$ROOT/claims" "$ROOT/blocks" "$ROOT/shards"
@@ -46,7 +46,19 @@ claim_next() {
   echo "$chosen"
 }
 
-log "worker starting on CMP GPU $GPU (cpus=$CPUS, queue=$QUEUE)"
+can_reuse_down() {
+  local L=$1 CGU=$2 CDN=$3
+  local LL=$(printf %02d "$L")
+  if [ "$CGU" = "t3" ] && [ "$CDN" = "t3" ] \
+     && [ -s "$ROOT/shards/L${LL}-fitq-t2p5dt3.safetensors" ] \
+     && [ -s "$ROOT/blocks/L${LL}-fitq-t2p5dt3/CHECK.json" ]; then
+    python3 -c "import json,sys; d=json.load(open('$ROOT/blocks/L${LL}-fitq-t2p5dt3/CHECK.json')); sys.exit(0 if d.get('verdict')=='PASS' and d.get('code_down')=='t3' else 1)"
+    return $?
+  fi
+  return 1
+}
+
+log "worker starting on A100 GPU $GPU (cpus=$CPUS, queue=$QUEUE)"
 while [ ! -e "$ROOT/STOP" ]; do
   temp=$(nvidia-smi -i "$GPU" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' || echo 0)
   if [ "${temp:-0}" -ge 82 ]; then
@@ -73,9 +85,16 @@ while [ ! -e "$ROOT/STOP" ]; do
   HOUT_IN=$(echo "$HOUT_EX" | sed "s|^$ROOT|/pilot|")
   HO_ARG=""
   [ -s "$CAP_HO/X_L${LL}_ho.npy" ] && HO_ARG="--ho-x /a4nx/capture/runs/20261124T230143-window/cap/X_L${LL}_ho.npy"
+  GU_ONLY=0
+  GU_ARG=""
   SKIP_HO_ARG="${SKIP_HO_EVAL:+--skip-ho-eval}"
+  if can_reuse_down "$L" "$CGU" "$CDN"; then
+    GU_ONLY=1
+    GU_ARG="--gate-up-only"
+    SKIP_HO_ARG="--skip-ho-eval"
+  fi
 
-  log "CLAIMED L${LL}-fitq-${TAG} (src=$(basename "$SRC"), existing=$(ls "$BDIR"/e*.json 2>/dev/null | wc -l)/24)"
+  log "CLAIMED L${LL}-fitq-${TAG} (src=$(basename "$SRC"), gate_up_only=$GU_ONLY, existing=$(ls "$BDIR"/e*.json 2>/dev/null | wc -l)/24)"
 
   if ! docker run --rm --pull never --name "fitq-enc-cmp${GPU}" \
     --runtime=nvidia --cpuset-cpus "$CPUS" --entrypoint "" \
@@ -83,6 +102,7 @@ while [ ! -e "$ROOT/STOP" ]; do
     -e NVIDIA_VISIBLE_DEVICES="$GPU" -e CUDA_VISIBLE_DEVICES=0 \
     -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     -e HOME=/tmp -e FITQ_ROOT=/fitq -e FITQ_CACHE_DIR=/pilot/fitq-cache/gpu${GPU} \
+    -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
     -v "$ROOT:/pilot" \
     -v "$FITQ:/fitq:ro" \
@@ -97,7 +117,7 @@ while [ ! -e "$ROOT/STOP" ]; do
       --code "$CGU" --code-down "$CDN" \
       --effort "${EFFORT_GU:-1x}" --effort-down "${EFFORT_DN:-1x}" \
       --expert-chunk 16 \
-      $HO_ARG $SKIP_HO_ARG >> "$LOG" 2>&1; then
+      $HO_ARG $SKIP_HO_ARG $GU_ARG >> "$LOG" 2>&1; then
     log "ERROR encoding L${LL}-fitq-${TAG} (releasing claim)"
     rm -f "$CLAIM"
     sleep 10
@@ -110,10 +130,18 @@ while [ ! -e "$ROOT/STOP" ]; do
   REF_CHK="/home/mbelli/ds41-opt4/blocks/L${LL}-${A4_TAG}/CHECK.json"
   REF_ARG=""
   [ -s "$REF_CHK" ] && REF_ARG="--ref-a4nx-check $REF_CHK"
-  if python3 "$ROOT/check_fitq_layer.py" --blocks "$BDIR" $REF_ARG --write >> "$LOG" 2>&1; then
+  REUSE_CHK=""
+  REUSE_ASM=""
+  if [ "$GU_ONLY" = "1" ]; then
+    REUSE_CHK="--reuse-down-blocks $ROOT/blocks/L${LL}-fitq-t2p5dt3"
+    REUSE_ASM="--reuse-down $ROOT/shards/L${LL}-fitq-t2p5dt3.safetensors"
+  fi
+  if python3 "$ROOT/check_fitq_layer.py" --blocks "$BDIR" $REF_ARG $REUSE_CHK --write >> "$LOG" 2>&1; then
     python3 "$ROOT/assemble_fitq_layer.py" \
       --layer "$L" --code "$CGU" --code-down "$CDN" \
-      --blocks "$BDIR" --out "$SHARD" >> "$LOG" 2>&1
+      --blocks "$BDIR" $REUSE_ASM --out "$SHARD" >> "$LOG" 2>&1
+    python3 -c "from pathlib import Path; [p.unlink() for p in Path('$BDIR').glob('e*-*.safetensors')]"
+    rm -f "$CLAIM"
     log "DONE L${LL}-fitq-${TAG}: CHECK PASS + assembled $(basename "$SHARD")"
   else
     log "CHECK FAIL on L${LL}-fitq-${TAG} (keeping claim for inspection!)"

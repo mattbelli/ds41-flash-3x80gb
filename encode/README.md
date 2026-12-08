@@ -1,12 +1,15 @@
-# Encoding the 33 Routed-Expert Shards (FITQ 1.0 SyAv & Legacy A4NX)
+# Encoding the Routed-Expert Shards (FITQ 1.0 SyAv All-40 `3.0 bpw`, `2.5d3.0`, & Legacy A4NX)
 
-You do **not** need to run these scripts to serve the model — `./tools/download.sh` pulls the pre-encoded 33 shards directly from Hugging Face. This directory documents and reproduces **both** the v2 **FITQ 1.0 `SyAv`** two-sided shards (`Mbelli1/DeepSeek-V4.1-Flash-1017-FITQ-3.0bpw-3x80GB`, KL `0.0325`) and the legacy v1 **A4NX** shards (`Mbelli1/DeepSeek-V4.1-Flash-1017-A4NX-3.0bpw-3x80GB`, KL `0.0378`).
+You do **not** need to run these scripts to serve the model — `./tools/download.sh` pulls the pre-encoded shards directly from Hugging Face. This directory documents and reproduces:
+- **All 40/40 uniform `3.0 bpw` (`t3`) FITQ 1.0 `SyAv` shards** (`Mbelli1/DeepSeek-V4.1-Flash-1017-FITQ-3.0bpw`, `190.50 GiB`, `15,360` experts)
+- **v2/v3 `2.5d3.0` + `t3` FITQ 1.0 `SyAv` shards** (`Mbelli1/DeepSeek-V4.1-Flash-1017-FITQ-3.0bpw-3x80GB`, `142.92 GiB`; combined with `t3` for v3 `hyb6mx-14t3` at KL `0.0307`)
+- **Legacy v1 A4NX shards** (`Mbelli1/DeepSeek-V4.1-Flash-1017-A4NX-3.0bpw-3x80GB`, KL `0.0378`)
 
 ---
 
-## v2 Pipeline: Two-Sided FITQ 1.0 `SyAv` (`encode/fitq/`)
+## v2 / v3 Pipeline: Two-Sided FITQ 1.0 `SyAv` (`encode/fitq/`)
 
-Every non-MXFP4 routed-expert layer (`6 × t3` at `3.0 bpw` + `27 × t2p5dt3` at `2.5/2.5/3.0 bpw`) is encoded directly from DeepSeek's original `MXFP4` (`E2M1 + E8M0`) weights using **Morrowmake's FITQ 1.0 `SyAv`** (`V=4`, `L=32` tail-biting trellis, centre `32347/256`) with **two-sided block-diagonal Fisher `H_out`** and **routed-blend `H_in`**.
+Every routed-expert layer (`40/40` uniform `t3` at `3.0 bpw` + `27` split `t2p5dt3` at `2.5/2.5/3.0 bpw`) is encoded directly from DeepSeek's original `MXFP4` (`E2M1 + E8M0`) weights using **Morrowmake's FITQ 1.0 `SyAv`** (`V=4`, `L=32` tail-biting trellis, centre `32347/256`) with **two-sided block-diagonal Fisher `H_out`** and **routed-blend `H_in`**.
 
 ### 1. Calibration Corpus (`calib-v2`)
 - **6-domain diverse corpus** covering code, prose/books, technical/wiki, math/reasoning, multilingual, and general web text, filtered for zero 12-word overlap with our 40-text API KL evaluation suite.
@@ -44,9 +47,11 @@ Key lossless changes:
 
 With all 5 GPUs (`3× CMP 170HX + 2× V100-SXM2-32GB`, watched by `gpu_thermal_guard.py`, `0` thermal trips), the remaining 19 `2.5d3.0` layers encoded, verified, and assembled in **`5h 52m`** (`~3.7 layers/hr`).
 
+- **Lossless `--gate-up-only` + `--reuse-down` (`t2p5dt3 → t3` upgrade):** Because `t2p5dt3` already encodes `down_proj` (`w2`) at full `1x` `t3` using the identical `H_in`/`H_out` inputs, upgrading all 27 `t2p5dt3` layers to full `3.0 bpw` (`t3`) skipped the redundant `down_proj` pass (`--gate-up-only` in `encode_fitq_layer.py`) and merged the bit-exact `w2` tensors from each verified `L<LL>-fitq-t2p5dt3.safetensors` shard (`--reuse-down` in `assemble_fitq_layer.py`, verified by `--reuse-down-blocks` in `check_fitq_layer.py`), producing byte-for-byte identical shards (`5,113,672,904` / `5,113,677,520` B) ~1.5× faster. The 7 native MXFP4 layers (`9, 24, 25, 26, 28, 29, 35`) had their full `H_in` captured and were encoded end-to-end across all 3 projections to complete all **`40/40` `t3` shards (`15,360` experts, `0` bad, max `rt_decode_max_rel = 2.904e-7`)**.
+
 ### 6. Verification Gate (`check_fitq_layer.py`, `assemble_fitq_layer.py`, `fitq_rank_check.py`)
-- Every block's first expert is round-trip decoded immediately during encoding (`rt_max <= 2.9e-7` across all 33 layers).
-- All `33 × 384 = 12,672` experts pass held-out verification (`0` bad experts, `0` non-finite values; per-layer stats recorded in HF `manifest.json`).
+- Every block's first expert is round-trip decoded immediately during encoding (`rt_max <= 2.904e-7` across all 40 `t3` and 27 `t2p5dt3` shards).
+- All `40 × 384 = 15,360` `t3` experts and all `27 × 384 = 10,368` `t2p5dt3` experts passed verification (`0` bad experts, `0` non-finite values; per-layer stats recorded in each HF repo's `manifest.json`).
 - Standalone 1-card GPU rank-check (`fitq_rank_check.py`, comparing the compiled `sm_80` CUDA kernel against exact FP32 reconstruction across 10 decode/prefill shapes) passed `10/10` on both `key=262` (`t3`) and `key=357` (`t2p5dt3`).
 
 ### FITQ Files (`encode/fitq/`)
@@ -54,15 +59,16 @@ With all 5 GPUs (`3× CMP 170HX + 2× V100-SXM2-32GB`, watched by `gpu_thermal_g
 | File | Purpose |
 |---|---|
 | `fitq_upstream_speedups.patch` | Bit-exact speedup + low-RAM patch against `Morrowmake/fitq` (`ab9047b`) |
-| `run_hout_3cmp.sh` | 3-CMP sharded two-sided Fisher `H_out` builder + `experts-L<LL>.pt` extractor |
-| `capture_hin_pilot.py` | 3-CMP routed-blend `H_in` activation & routing capture (`524K` tokens/layer) |
-| `encode_fitq_layer.py` | Resumable 16-expert-block two-sided FITQ 1.0 `SyAv` encoder (`--self-test-cpu` included) |
-| `check_fitq_layer.py` | Per-layer 384-expert held-out verification gate (`CHECK.json`) |
-| `assemble_fitq_layer.py` | Assembles 24 verified blocks into a single `L<LL>-fitq-<tag>.safetensors` shard |
+| `run_hout_3cmp.sh` | 3-card sharded two-sided Fisher `H_out` builder + `experts-L<LL>.pt` extractor |
+| `capture_hin_pilot.py` | Routed-blend `H_in` activation & routing capture (`524K` tokens/layer, all 40 layers) |
+| `fetch_mxfp4_layer_hf.py` | Single-layer HTTP range fetcher for native MXFP4 (`w1/w3` or full `w1/w3/w2`) directly from HF |
+| `encode_fitq_layer.py` | Resumable 16-expert-block two-sided FITQ 1.0 `SyAv` encoder (`--gate-up-only` + `--self-test-cpu` included) |
+| `check_fitq_layer.py` | Per-layer 384-expert verification gate (`CHECK.json`, supports `--reuse-down-blocks`) |
+| `assemble_fitq_layer.py` | Assembles 24 verified blocks into `L<LL>-fitq-<tag>.safetensors` (supports bit-exact `--reuse-down`) |
 | `fitq_rank_check.py` | 1-card exact GPU kernel numerical check for `key=262` (`t3`) and `key=357` (`t2p5dt3`) |
-| `worker_cmp_fitq.sh`, `worker_v100_fitq.sh`, `launch_5card_encode.sh` | Lock-coordinated 5-GPU (`3× CMP + 2× V100`) fleet workers |
+| `worker_cmp_fitq.sh`, `worker_v100_fitq.sh`, `launch_5card_encode.sh` | Lock-coordinated 5-GPU fleet workers with automatic `--gate-up-only` / `--reuse-down` detection |
 | `gpu_thermal_guard.py` | Multi-host active core + HBM thermal guard daemon (`soft 80 °C` / `resume 72 °C` / `hard 85 °C`) |
-| `make_fitq_overlay.py` | Zero-copy symlink overlay builder for testing partial/full FITQ layer mixes |
+| `make_fitq_overlay.py`, `make_fitq_custom.py` | Zero-copy symlink overlay builders for testing arbitrary MXFP4 / `t3` / `t2p5dt3` 40-layer mixes |
 
 ---
 
