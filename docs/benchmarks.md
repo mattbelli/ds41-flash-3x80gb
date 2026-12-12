@@ -78,20 +78,21 @@ Measured via teacher-forced top-100 logprobs (`vllm_agree.py --path prompt --k 1
 
 Same cards, image, preset and tuning; only the motherboard changed (Supermicro `H11SSL-i` Gen3 x16/x16/x4 → Tyan `S8030GM2NE` Gen4 x16/x16/x4). Measured on the successor `vllm-ampere-next:prod-20261209` stack with the same TP3 `hyb6mx-14t3` checkpoint, so treat the deltas as the link effect rather than absolute scores for this repo's image. `0` NVRM Xids; `p2p r/w` `OK` on all pairs; ECC enabled, `0` uncorrectable.
 
-| Workload | Gen3 `H11SSL-i` | Gen4 `S8030GM2NE` | Change |
+| Benchmark | Gen3 `H11SSL-i` | Gen4 `S8030GM2NE` | Gain |
 |---|---:|---:|---:|
-| Labbench structured, 1u | `369.6` | **`398.9 tok/s`** | **`+7.9%`** |
-| Labbench code, 1u | `354.5` | **`370.5 tok/s`** | **`+4.5%`** |
-| Labbench prose, 1u | `192.0` | **`194.8 tok/s`** | **`+1.5%`** |
-| MIA structured, 1u | `370.2` (`16.09 ms`) | **`396.9 tok/s`** (`15.00 ms`) | **`+7.2%`** |
-| MIA structured, 4u aggregate | `691.7` (`7.26 ms`) | **`794.4 tok/s`** (`6.04 ms`) | **`+14.8%`** |
-| MIA code, 4u aggregate | `288.8` (`7.02 ms`) | **`302.9 tok/s`** (`6.17 ms`) | **`+4.9%`** |
-| MIA prose, 4u aggregate | `354.0` (`7.69 ms`) | **`431.6 tok/s`** (`6.32 ms`) | **`+21.9%`** |
-| 50K cold prefill (median of 3) | `2,949 tok/s` (`18.99 / 15.33 s`) | **`4,318 tok/s`** (`11.53 / 11.59 s`) | **`+46.4%`** |
+| 1-user structured (labbench) | `369.6 tok/s` | **`398.9 tok/s`** (peak `399.5`) | **`+7.9%`** |
+| 1-user code (labbench) | `354.5 tok/s` | **`370.5 tok/s`** | **`+4.5%`** |
+| 1-user prose (labbench) | `192.0 tok/s` | **`194.8 tok/s`** | **`+1.5%`** |
+| 1-user step latency (mia) | `15.80–16.64 ms` | **`14.68–15.23 ms`** | **`7–8.5%` faster/step** |
+| 4-user structured (per-user / agg) | `204.9` / `691.7 tok/s` | **`246.3` / `794.4 tok/s`** | **`+20.2%` /u · `+14.8%` agg** |
+| 4-user code (per-user / agg) | `158.9` / `288.8 tok/s` | **`190.3` / `302.9 tok/s`** | **`+19.8%` /u · `+4.9%` agg** |
+| 4-user prose (per-user / agg) | `97.5` / `354.0 tok/s` | **`124.6` / `431.6 tok/s`** | **`+27.8%` /u · `+21.9%` agg** |
+| 4-user step latency (mia) | `7.02–7.69 ms` | **`6.04–6.32 ms`** | **`12–17.8%` faster/step** |
+| 50K cold prefill (median of 3) | `3,325 tok/s` (`15.05 s`) | **`4,318 tok/s`** (`11.53–11.59 s`; runs `3,459` / `4,340` / `4,318`) | **`+29.9%` (`-3.5 s`)** |
 
-The `~28–30%` of 50K prefill still spent waiting on the Gen4 **x4** card's `~6.3 GB/s` link is the headroom the `0201` cap mod removes (projected `~5,400–5,900 tok/s`). The Gen3 1u MIA baseline is the Phase 3E Clean run (`370.2 tok/s`, `16.09 ms`), because the Gen3 `live-cutover` run did not include MIA.
+Gen3 baselines: labbench and 4-user MIA from the Gen3 `live-cutover` run (`gmu968`); 1-user MIA step latency and 50K prefill from Gen3 Phase 3E Clean (`16.09 / 16.64 / 15.80 ms`, `3,325 tok/s` from runs `2,757 / 3,325 / 3,328`). 1-user MIA is quoted as **step latency** rather than `tok/s` because greedy acceptance shifted with the new GPU rank order (`0.76 → 0.63` code, `0.44 → 0.37` prose) even though every step got faster.
 
-Raw receipts: [`results/s8030-gen4-20261211/`](https://github.com/mattbelli/cmp-llm-lab/tree/main/results/s8030-gen4-20261211); analysis: [`S8030_GEN4_RESULTS.md`](https://github.com/mattbelli/cmp-llm-lab/blob/main/vllm-ampere-next/S8030_GEN4_RESULTS.md).
+The `~28–30%` of 50K prefill still spent waiting on the Gen4 **x4** card's `~6.3 GB/s` link is the headroom the `0201` cap mod removes (projected `~5,400–5,900 tok/s`). Raw receipts: [`results/s8030-gen4-20261211/`](https://github.com/mattbelli/cmp-llm-lab/tree/main/results/s8030-gen4-20261211); analysis: [`S8030_GEN4_RESULTS.md`](https://github.com/mattbelli/cmp-llm-lab/blob/main/vllm-ampere-next/S8030_GEN4_RESULTS.md).
 
 ### Prefill, Mixed Workload & Multimodal
 

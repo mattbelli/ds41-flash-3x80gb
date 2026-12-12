@@ -36,20 +36,20 @@ The host now runs the **PCIe Gen4** Tyan `S8030GM2NE` (x16/x16/x4); it previousl
 
 Both columns are the **same checkpoint** (`hyb6mx-14t3`) on the **same image** (`vllm-ampere-next:prod-20261209`), so the delta is purely the **PCIe Gen3 → Gen4 link upgrade** (`8.0 → 16.0 GT/s`): cards, weights, preset and tuning were untouched. `nvidia-smi topo -p2p r` reads `OK` on all three pairs, ECC is enabled with `0` uncorrectable errors, and the boot plus the benchmark run carried **`0` NVRM Xids**.
 
-| Workload | Gen3 `H11SSL-i` | **Gen4 `S8030GM2NE` (current rig)** | Δ |
+| Benchmark | Gen3 `H11SSL-i` | **Gen4 `S8030GM2NE` (current rig)** | Gain |
 |---|---:|---:|---:|
-| **Labbench structured**, 1u | `369.6` | **`398.9 tok/s`** | **`+7.9%`** |
-| **Labbench code**, 1u | `354.5` | **`370.5 tok/s`** | **`+4.5%`** |
-| **Labbench prose**, 1u | `192.0` | **`194.8 tok/s`** | **`+1.5%`** |
-| **MIA structured**, 1u | `370.2` (`16.09 ms/step`) | **`396.9 tok/s`** (`15.00 ms/step`) | **`+7.2%`** (`-6.7%` step ms) |
-| **MIA code**, 1u | `282.4` (`16.64 ms/step`) | **`269.1 tok/s`** (`15.23 ms/step`) | `-4.7%` tok/s, **`-8.5%`** step ms |
-| **MIA prose**, 1u | `202.0` (`15.80 ms/step`) | **`194.2 tok/s`** (`14.68 ms/step`) | `-3.9%` tok/s, **`-7.1%`** step ms |
-| **MIA structured**, 4u (per-user / aggregate) | `204.9` / `691.7` (`7.26 ms`) | **`246.3` / `794.4 tok/s`** (`6.04 ms`) | **`+20.2%` /u · `+14.8%` agg** |
-| **MIA code**, 4u (per-user / aggregate) | `158.9` / `288.8` (`7.02 ms`) | **`190.3` / `302.9 tok/s`** (`6.17 ms`) | **`+19.8%` /u · `+4.9%` agg** |
-| **MIA prose**, 4u (per-user / aggregate) | `97.5` / `354.0` (`7.69 ms`) | **`124.6` / `431.6 tok/s`** (`6.32 ms`) | **`+27.8%` /u · `+21.9%` agg** |
-| **50K cold prefill** (`war-and-peace`, median of 3) | `2,949 tok/s` (`18.99 / 15.33 s`) | **`4,318 tok/s`** (`11.53 / 11.59 s`) | **`+46.4%`** |
+| **1-user structured** (labbench) | `369.6 tok/s` | **`398.9 tok/s`** (peak `399.5`) | **`+7.9%`** |
+| **1-user code** (labbench) | `354.5 tok/s` | **`370.5 tok/s`** | **`+4.5%`** |
+| **1-user prose** (labbench) | `192.0 tok/s` | **`194.8 tok/s`** | **`+1.5%`** |
+| **1-user step latency** (mia) | `15.80–16.64 ms` | **`14.68–15.23 ms`** | **`7–8.5%` faster/step** |
+| **4-user structured** (per-user / agg) | `204.9` / `691.7 tok/s` | **`246.3` / `794.4 tok/s`** | **`+20.2%` /u · `+14.8%` agg** |
+| **4-user code** (per-user / agg) | `158.9` / `288.8 tok/s` | **`190.3` / `302.9 tok/s`** | **`+19.8%` /u · `+4.9%` agg** |
+| **4-user prose** (per-user / agg) | `97.5` / `354.0 tok/s` | **`124.6` / `431.6 tok/s`** | **`+27.8%` /u · `+21.9%` agg** |
+| **4-user step latency** (mia) | `7.02–7.69 ms` | **`6.04–6.32 ms`** | **`12–17.8%` faster/step** |
+| **50K cold prefill** (median of 3) | `3,325 tok/s` (`15.05 s`) | **`4,318 tok/s`** (`11.53–11.59 s`; runs `3,459` / `4,340` / `4,318`) | **`+29.9%` (`-3.5 s`)** |
 
-- **Why 1u MIA code/prose `tok/s` dip while every step got faster:** per-draft-step latency improved on both (`-8.5%` / `-7.1%`), but greedy `temperature=0` trajectories shifted slightly under the new GPU rank order — acceptance fell `0.76 → 0.63` (code) and `0.44 → 0.37` (prose), so fewer tokens land per step. Structured decode and all `4u` cases improved on both metrics.
+- **Gen3 baseline per row:** labbench and 4-user MIA from the Gen3 `live-cutover` run (`gmu968`); 1-user MIA step latency and 50K prefill from Gen3 Phase 3E Clean (`16.09 / 16.64 / 15.80 ms`; `3,325 tok/s`, runs `2,757 / 3,325 / 3,328`).
+- **Why 1-user MIA is quoted as step latency:** raw per-draft-step latency improved on all three (`16.09 → 15.00`, `16.64 → 15.23`, `15.80 → 14.68 ms`), but greedy `temperature=0` trajectories shifted under the new GPU rank order, so acceptance fell (`0.76 → 0.63` code, `0.44 → 0.37` prose) and per-step `tok/s` followed it (`282.4 → 269.1`, `202.0 → 194.2`). On labbench and all `4u` cases both metrics improved.
 - **Not re-run on Gen4:** KL/top-1/domain KL, HumanEval accuracy, KV capacity, multimodal check, and the mixed 1-generator + 50K-reader `mixtest` (Gen3: `76.0 tok/s` decode + `508 tok/s` read, `9000/9000` tokens, `0` errors).
 - **This repo's own v3 image on the Gen3 board** measured Labbench `374.4 / 332.2 / 189.7`, MIA `374.7 / 280.0 / 183.9`, and 50K prefill `1,799 tok/s` (see `docs/benchmarks.md` for the full v3/v2/v1 Gen3 tables).
 
@@ -106,7 +106,7 @@ Stop cleanly with `./stop.sh` (never `kill -9` a multi-GPU vLLM process).
 
 - **3× 80 GB CMP 170HX** (`sm_80`, unlocked/flashed to 80 GB).
   - **Will NOT fit on 3× 64 GB or 64/40/64 GB cards** — weights + runtime buffers take `72.11 GiB` per card in TP3 (`hyb6mx-14t3`). For 64/40/64 GB cards, see [AlexBrandes/cmp170hx-deepseek-v41-flash](https://github.com/AlexBrandes/cmp170hx-deepseek-v41-flash) (`2.2bpw` PP3).
-- **PCIe P2P strongly recommended** for TP3 (run `./tools/p2p_check.sh` to verify links and P2P). Our test box runs **PCIe Gen4** x16/x16/x4 with P2P enabled (`P2P=1`); before the 2026-12-11 board swap it ran PCIe Gen3 x16/x16/x4, which measured 1.5–46% lower depending on the workload (see the Gen4 section above). If P2P is unavailable, set `P2P=0` in `.env` (slower all-reduces).
+- **PCIe P2P strongly recommended** for TP3 (run `./tools/p2p_check.sh` to verify links and P2P). Our test box runs **PCIe Gen4** x16/x16/x4 with P2P enabled (`P2P=1`); before the 2026-12-11 board swap it ran PCIe Gen3 x16/x16/x4, which measured 1.5–29.9% lower depending on the workload (see the Gen4 section above). If P2P is unavailable, set `P2P=0` in `.env` (slower all-reduces).
 - **Linux x86-64**, NVIDIA driver supporting CUDA 13 + P2P, Docker + NVIDIA Container Toolkit, `curl`, `python3`, `bc`.
 - **~410 GiB free on fast NVMe SSD** (`hyb6mx-14t3` default):
   - `66.7 GiB`: 14 uniform `3.0 bpw` (`t3`) FITQ 1.0 `SyAv` shards from [Mbelli1/DeepSeek-V4.1-Flash-1017-FITQ-3.0bpw](https://huggingface.co/Mbelli1/DeepSeek-V4.1-Flash-1017-FITQ-3.0bpw) *(hosts all 40/40 `3.0 bpw` layers for custom mix-and-match)*
