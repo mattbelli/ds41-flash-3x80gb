@@ -15,7 +15,7 @@ case "${1:-start}" in
   start|restart)
     docker image inspect "$IMAGE" > /dev/null 2>&1 || ./docker/build.sh
     ./serve.sh
-    echo "waiting for engine on 127.0.0.1:$PORT (first start compiles JIT kernels: ~7-10 min)..."
+    echo "waiting for engine on 127.0.0.1:$PORT (first start loads shards & warms CUDA graphs: ~5-7 min)..."
     for _ in $(seq 1 180); do
       if curl -sf "http://127.0.0.1:$PORT/health" > /dev/null; then
         echo "ready: http://127.0.0.1:$PORT/v1 (model: deepseek-v4.1-flash)"

@@ -1,0 +1,47 @@
+# Measured TP3 all-reduce thresholds on serv (3x A100 80GB PCIe: Gen3 x16 / x16 / x4, NODE topology).
+# Evidence: qual-20261209T045711/bench-tp3-ar.log, qual-20261209T142209/{bench-tp3-ar-kpair,sweep-kpair}.log,
+# and V1 FlashInfer ar3.txt (true_ring 29.1us @ 61KB, 174.3us @ 327KB).
+schema = "sm80-tuning/1"
+card = "NVIDIA A100 80GB PCIe"
+
+[[row]]
+op = "allreduce"
+param = "flags_max_bytes"
+key = {world_size = 3, hidden = 5120}
+value = 65536
+evidence = "bench_tp3_ar.py symmetric 3-owner on 3x A100 (x16/x16/x4 NODE): 61KB flags_2s 63.8us < nccl 70.1us; 123KB nccl 97.3us < flags_2s 121.0us; 246KB nccl 157.9us < flags_2s 242.7us"
+
+[[row]]
+op = "allreduce"
+param = "flags_pair_max_bytes"
+key = {world_size = 3, hidden = 5120}
+value = 65536
+evidence = "kPair pure BF16 MoE/residual on serv (x16/x16/x4): contiguous kPair beats NCCL BF16 at 10KB (16.7 vs 21.8us) and 61KB (60.4 vs 70.1us), while >64KB (123KB/246KB) routes to NCCL BF16 (97.3/157.9us vs kPair 115.5/212.4us, saving ~2.5ms/step at 4u)"
+
+[[row]]
+op = "allreduce"
+param = "flags_pair_round_once_max_bytes"
+key = {world_size = 3, hidden = 5120}
+value = 524288
+evidence = "kPair round-once wo_b (40x/step) on serv (x16/x16/x4): kPair beats NCCL FP32 at 10KB (16.7 vs 31.1us), 61KB (60.4 vs 97.8us), 123KB (115.5 vs 158.3us), 246KB (212.4 vs 262.7us, -2.01ms/step), and 492KB (399.1 vs 492.6us), leaving prefill (>=2.6MB) on CeRing(3)"
+
+[[row]]
+op = "allreduce"
+param = "flags_ring_max_bytes"
+key = {world_size = 3, hidden = 5120}
+value = 524288
+evidence = "Opt-in VLLM_SM80_FLAGS_TP3_RING=1 cut-through neighbor ring (ar3.txt: 9.7us @ 10KB, 29.1us @ 61KB, 174.3us @ 327KB; zero 2-to-1 PCIe incast into x4 GPU 2)"
+
+[[row]]
+op = "allreduce"
+param = "flags_ring_round_once_max_bytes"
+key = {world_size = 3, hidden = 5120}
+value = 524288
+evidence = "Opt-in VLLM_SM80_FLAGS_TP3_RING=1 round-once wo_b with exact FP32 hop-1 (single BF16 rounding, zero 2-to-1 PCIe incast, covers up to 512KB before CeRing(3))"
+
+[[row]]
+op = "allreduce"
+param = "flags_one_shot_max_bytes"
+key = {world_size = 3, hidden = 5120}
+value = 4096
+evidence = "bench_tp3_ar.py symmetric 3-owner on 3x A100 (x16/x16/x4 NODE): at 10KB two-shot 22.1us < one-shot 24.4us; at 61KB two-shot 62.0us < one-shot 88.6us"

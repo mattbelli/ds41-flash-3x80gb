@@ -1,0 +1,57 @@
+{
+ "schema": "dspark-depth-policy/1",
+ "max_depth": 5,
+ "features": [
+  "bias",
+  "logit_conf",
+  "logit_top1"
+ ],
+ "logit_clamp": 1e-06,
+ "weights": [
+  [-0.466515, 0.777524, 0.398681],
+  [-0.425824, 0.369481, 0.539389],
+  [-0.431800, 0.182430, 0.588773],
+  [-0.448634, 0.126565, 0.551422],
+  [-0.577060, 0.135630, 0.642896]
+ ],
+ "costs": {
+  "1": {
+   "0": 14.55,
+   "1": 14.64,
+   "2": 14.73,
+   "3": 14.82,
+   "4": 14.91,
+   "5": 15.00
+  },
+  "2": {
+   "0": 17.10,
+   "1": 17.30,
+   "2": 17.50,
+   "3": 17.70,
+   "4": 17.90,
+   "5": 18.10
+  },
+  "3": {
+   "0": 19.65,
+   "1": 19.95,
+   "2": 20.25,
+   "3": 20.55,
+   "4": 20.85,
+   "5": 21.15
+  },
+  "4": {
+   "0": 22.20,
+   "1": 22.60,
+   "2": 23.00,
+   "3": 23.40,
+   "4": 23.80,
+   "5": 24.20
+  }
+ },
+ "tau": {
+  "2": 0.16722,
+  "3": 0.13964,
+  "4": 0.10514
+ },
+ "notes": "Calibrated for serv 3x A100 80GB PCIe Gen4 S8030 TP3 hyb6mx-14t3 (K=5, no host_width; compatible with VLLM_SM80_SHARD_ARGMAX=1 and FULL_DECODE_ONLY graphs). Anchored to measured fixed-cap_drafts Gen4 MIA step times (1u structured 15.03 ms vs masked 1u prose 14.82 ms -> ~0.09 ms/row slope at b=1 so 1-user only trims dead tail drafts instead of over-trimming temp=1.0 prose/thinking; 4u structured 24.20 ms batch step; b>=2 uses tau)."
+}

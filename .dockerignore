@@ -1,0 +1,15 @@
+.git
+.env
+cache/
+docs/
+encode/
+tools/
+README.md
+NOTICE.md
+LICENSE
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.log
+**/*.part
+.DS_Store
