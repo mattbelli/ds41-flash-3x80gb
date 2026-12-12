@@ -8,7 +8,7 @@ DeepSeek-V4.1-Flash has 64 attention heads across 8 output groups, a 129,280-tok
 
 - **Attention head & group padding (`dsv41_tp_pad.py`, `cfgpad/`, `qpad/`):** pads 64 heads / 8 groups → **72 heads / 9 groups** (`24` per rank; virtual group 8 copies group 7 with zeroed `wo_b` columns so numerics are exact), and pads `q` heads `24 → 32` for the compiled fused insert kernel.
 - **Vocab & drafter expert padding (`vocab/`, `experts/`):** pads vocab to `lcm(64, 3)` (`129,280 → 129,408`) and shards the DSpark drafter's 128 experts across 3 ranks cleanly without EP.
-- **3-rank PCIe IPC true-ring all-reduce (`ar3/`):** adds 3-rank kernels (`DSV41_TP3_IPC=1`) to FlashInfer's PCIe IPC all-reduce. Measured on our host (2× Gen3 x16 + 1× Gen3 x4): `9.72 µs` (1 row), `21.63 µs` (4 rows), `29.14 µs` (6 rows) — **3×–4× faster than 3-rank NCCL** (`37–83 µs`).
+- **3-rank PCIe IPC true-ring all-reduce (`ar3/`):** adds 3-rank kernels (`DSV41_TP3_IPC=1`) to FlashInfer's PCIe IPC all-reduce. Measured on our host while it ran the PCIe **Gen3** board (2× Gen3 x16 + 1× Gen3 x4, 2026-12): `9.72 µs` (1 row), `21.63 µs` (4 rows), `29.14 µs` (6 rows) — **3×–4× faster than 3-rank NCCL** (`37–83 µs`). *(The host is now on PCIe Gen4 — see `docs/benchmarks.md` §2 for the link-upgrade deltas; these `ar3` figures have not been re-measured on Gen4.)*
 - **3-rank copy-engine owner-sum (`ce3/`, `opt1/`):** overlaps prefill TP all-reduces with compute (`DSV41_CE3=1`, `DSV41_CE_MEDIUM=1`, `DSV41_SPLIT_MIN_ROWS=256`).
 
 ## 2. All-Tensor-Core Mixed Weight Pack (v3 `hyb6mx-14t3`, v2 `r1-fitq33`, & v1 A4NX Compatible)

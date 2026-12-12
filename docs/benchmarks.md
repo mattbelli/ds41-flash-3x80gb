@@ -2,7 +2,9 @@
 
 All measurements below were collected on one host:
 - **CPU / RAM:** AMD EPYC 7V12 (64 cores, 1 NUMA node), 128 GB DDR4-3200
-- **GPUs:** 3× NVIDIA CMP 170HX unlocked/flashed to 80 GB (`sm_80`; `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; 2× PCIe Gen3 x16 + 1× Gen3 x4, P2P enabled)
+- **GPUs:** 3× NVIDIA GA100 flashed/unlocked to A100 80GB PCIe (`10de:20b5`, `81,920 MiB`, VBIOS `92.00.A0.00.03`; `sm_80`; `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; PCIe **P2P enabled**)
+  - **Current host:** Tyan `S8030GM2NE`, PCIe **Gen4** x16/x16/x4 (the x4 card is serial `1322921014934`, missing its 0201 lane capacitors)
+  - **Tables below (v3/v2/v1) were measured on the earlier board:** Supermicro `H11SSL-i`, PCIe **Gen3** x16/x16/x4 — the Gen3 → Gen4 delta is the *PCIe Gen3 → Gen4* subsection under §2;
 - **Storage:** NVMe SSD holding both the hybrid checkpoint (`209.2 GiB` for `hyb6mx-14t3`) and DeepSeek's Engram tables (`189 GiB`)
 
 ## 1. Quality (KL Divergence vs Official DeepSeek-V4.1-Flash API)
@@ -71,6 +73,25 @@ Measured via teacher-forced top-100 logprobs (`vllm_agree.py --path prompt --k 1
 | Structured | **`374.4`** (`375.0 / 374.4 / 374.2`) | `373.7` | `376.3` |
 | Code | **`332.2`** (`320.2 / 341.8 / 332.2`) | `341.7` | `352.9` |
 | Prose | **`189.7`** (`189.2 / 189.7 / 194.6`) | `180.0` | `190.7` |
+
+### PCIe Gen3 → Gen4 (`Tyan S8030GM2NE`)
+
+Same cards, image, preset and tuning; only the motherboard changed (Supermicro `H11SSL-i` Gen3 x16/x16/x4 → Tyan `S8030GM2NE` Gen4 x16/x16/x4). Measured on the successor `vllm-ampere-next:prod-20261209` stack with the same TP3 `hyb6mx-14t3` checkpoint, so treat the deltas as the link effect rather than absolute scores for this repo's image. `0` NVRM Xids; `p2p r/w` `OK` on all pairs; ECC enabled, `0` uncorrectable.
+
+| Workload | Gen3 `H11SSL-i` | Gen4 `S8030GM2NE` | Change |
+|---|---:|---:|---:|
+| Labbench structured, 1u | `369.6` | **`398.9 tok/s`** | **`+7.9%`** |
+| Labbench code, 1u | `354.5` | **`370.5 tok/s`** | **`+4.5%`** |
+| Labbench prose, 1u | `192.0` | **`194.8 tok/s`** | **`+1.5%`** |
+| MIA structured, 1u | `370.2` (`16.09 ms`) | **`396.9 tok/s`** (`15.00 ms`) | **`+7.2%`** |
+| MIA structured, 4u aggregate | `691.7` (`7.26 ms`) | **`794.4 tok/s`** (`6.04 ms`) | **`+14.8%`** |
+| MIA code, 4u aggregate | `288.8` (`7.02 ms`) | **`302.9 tok/s`** (`6.17 ms`) | **`+4.9%`** |
+| MIA prose, 4u aggregate | `354.0` (`7.69 ms`) | **`431.6 tok/s`** (`6.32 ms`) | **`+21.9%`** |
+| 50K cold prefill (median of 3) | `2,949 tok/s` (`18.99 / 15.33 s`) | **`4,318 tok/s`** (`11.53 / 11.59 s`) | **`+46.4%`** |
+
+The `~28–30%` of 50K prefill still spent waiting on the Gen4 **x4** card's `~6.3 GB/s` link is the headroom the `0201` cap mod removes (projected `~5,400–5,900 tok/s`). The Gen3 1u MIA baseline is the Phase 3E Clean run (`370.2 tok/s`, `16.09 ms`), because the Gen3 `live-cutover` run did not include MIA.
+
+Raw receipts: [`results/s8030-gen4-20261211/`](https://github.com/mattbelli/cmp-llm-lab/tree/main/results/s8030-gen4-20261211); analysis: [`S8030_GEN4_RESULTS.md`](https://github.com/mattbelli/cmp-llm-lab/blob/main/vllm-ampere-next/S8030_GEN4_RESULTS.md).
 
 ### Prefill, Mixed Workload & Multimodal
 

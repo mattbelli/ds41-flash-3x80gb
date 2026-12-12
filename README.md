@@ -16,7 +16,7 @@ Every routed-expert layer runs on Tensor Cores (**0 `mul1` layers**):
 
 ## Headline Results (v3 `hyb6mx-14t3` vs v2 `r1-fitq33` vs v1 `r1-all-tc`)
 
-Measured on **3× 80 GB CMP 170HX** flashed/unlocked (`sm_80`; `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; 2× PCIe Gen3 x16 + 1× Gen3 x4, P2P enabled) on an AMD EPYC 7V12 host *(note: stock 74-SM / 170–180 W CMP 170HX cards will score lower in proportion to SM count and clocks)*:
+Measured on **3× NVIDIA GA100 flashed/unlocked to A100 80GB PCIe** (`10de:20b5`, `81,920 MiB`, VBIOS `92.00.A0.00.03`; `sm_80`, `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; PCIe **P2P enabled**) on an AMD EPYC 7V12 host. The tables below were recorded while the host ran the **PCIe Gen3** x16/x16/x4 Supermicro `H11SSL-i`; the same host is now on a **PCIe Gen4** x16/x16/x4 Tyan `S8030GM2NE` (see the Gen4 section below the table) *(note: stock 74-SM / 170–180 W CMP 170HX cards will score lower in proportion to SM count and clocks)*:
 
 | Metric | **v3 `hyb6mx-14t3` (Default)** | v2 `r1-fitq33` | v1 `r1-all-tc` (A4NX) | Notes |
 |---|---:|---:|---:|---|
@@ -31,6 +31,26 @@ Measured on **3× 80 GB CMP 170HX** flashed/unlocked (`sm_80`; `126 / 122 / 110 
 | **Mixed 1 decode + 50K prefill** (`mixtest`) | **`76.0 tok/s`** + **`508 tok/s`** read | `114.6 tok/s` + `666 tok/s` read | `110.7 tok/s` + `658 tok/s` read | `9000/9000` tokens, pauses `[0.28, 0.29, 0.29] s`, `0` errors, `0` Xids |
 | **KV cache capacity** | **`1,049,935 tokens`** | `1,344,302 tokens` | `1,344,302 tokens` | `72.11 GiB` weights + `1.99 GiB` KV/card (**`2.00×`** at `524K`) |
 | **Multimodal image check** (`256×256` PNG) | **Pass (`0.37 s`)** | Pass (`0.37 s`) | Pass (`0.42 s`) | Host-offloaded BF16 vision tower + aligner |
+
+### PCIe Gen3 → Gen4 (`Tyan S8030GM2NE`, 2026-12-12)
+
+The host board was swapped from the Supermicro `H11SSL-i` (PCIe **Gen3**, x16/x16/x4) to a Tyan `S8030GM2NE` (PCIe **Gen4**, x16/x16/x4). Cards, weights, preset and tuning were unchanged — only the links changed, from `8.0` to `16.0 GT/s`. `nvidia-smi topo -p2p r` reads `OK` on all three pairs, ECC is enabled with 0 uncorrectable errors, and the whole boot plus benchmark run carried **0 NVRM Xids**.
+
+These numbers were measured on the successor `vllm-ampere-next` image (`prod-20261209`) with this same TP3 `hyb6mx-14t3` checkpoint, using that stack's own Gen3 `live-cutover` run as the baseline, so treat them as **the PCIe-link effect on this checkpoint** rather than absolute scores for the `ds41-cmp170hx` / `ds41-flash-3x80gb` image (whose v3 Gen3 numbers are the table above).
+
+| Metric | Gen3 `H11SSL-i` | Gen4 `S8030GM2NE` | Change |
+|---|---:|---:|---:|
+| **1u Labbench structured** | `369.6` | **`398.9 tok/s`** | **`+7.9%`** |
+| **1u Labbench code** | `354.5` | **`370.5 tok/s`** | **`+4.5%`** |
+| **1u Labbench prose** | `192.0` | **`194.8 tok/s`** | **`+1.5%`** |
+| **1u MIA structured** | `370.2` | **`396.9 tok/s`** (`15.00 ms/step`) | **`+7.2%`** (`-6.7%` step ms) |
+| **4u MIA structured** (agg / per-user) | `691.7` / `204.9` | **`794.4` / `246.3 tok/s`** (`6.04 ms/step`) | **`+14.8%` agg / `+20.2%` per-user** |
+| **4u MIA code** (agg / per-user) | `288.8` / `158.9` | **`302.9` / `190.3 tok/s`** (`6.17 ms/step`) | **`+4.9%` agg / `+19.8%` per-user** |
+| **4u MIA prose** (agg / per-user) | `354.0` / `97.5` | **`431.6` / `124.6 tok/s`** (`6.32 ms/step`) | **`+21.9%` agg / `+27.8%` per-user** |
+| **50K cold prefill** (`war-and-peace`, median of 3) | `2,949 tok/s` (`18.99 / 15.33 s`) | **`4,318 tok/s`** (`11.53 / 11.59 s`) | **`+46.4%`** |
+
+- **Link width is now the only remaining lever:** one card (`0000:01:00.0`, serial `1322921014934`) still negotiates **Gen4 x4** because it lacks the 12× `0201` lane capacitors on lanes 4–15. It carries `~54.6 GB` of all-reduce traffic per 50K prefill, so fitting those capacitors is projected at **`~5,400–5,900 tok/s`** 50K prefill (`+25–35%`), `410+ tok/s` 1u and `830+ tok/s` 4u aggregate.
+- **Full analysis & raw receipts:** [`vllm-ampere-next/S8030_GEN4_RESULTS.md`](https://github.com/mattbelli/cmp-llm-lab/blob/main/vllm-ampere-next/S8030_GEN4_RESULTS.md) and [`results/s8030-gen4-20261211/`](https://github.com/mattbelli/cmp-llm-lab/tree/main/results/s8030-gen4-20261211) in `cmp-llm-lab`.
 
 ### Available Weight Presets (`WEIGHT_PRESET` in `.env`)
 
@@ -78,7 +98,7 @@ Stop cleanly with `./stop.sh` (never `kill -9` a multi-GPU vLLM process).
 
 - **3× 80 GB CMP 170HX** (`sm_80`, unlocked/flashed to 80 GB).
   - **Will NOT fit on 3× 64 GB or 64/40/64 GB cards** — weights + runtime buffers take `72.11 GiB` per card in TP3 (`hyb6mx-14t3`). For 64/40/64 GB cards, see [AlexBrandes/cmp170hx-deepseek-v41-flash](https://github.com/AlexBrandes/cmp170hx-deepseek-v41-flash) (`2.2bpw` PP3).
-- **PCIe P2P strongly recommended** for TP3 (run `./tools/p2p_check.sh` to verify links and P2P). Our test box runs 2× Gen3 x16 + 1× Gen3 x4 with P2P enabled (`P2P=1`). If P2P is unavailable, set `P2P=0` in `.env` (slower all-reduces).
+- **PCIe P2P strongly recommended** for TP3 (run `./tools/p2p_check.sh` to verify links and P2P). Our test box runs **PCIe Gen4** x16/x16/x4 with P2P enabled (`P2P=1`); before the 2026-12-11 board swap it ran PCIe Gen3 x16/x16/x4, which measured 1.5–46% lower depending on the workload (see the Gen4 section above). If P2P is unavailable, set `P2P=0` in `.env` (slower all-reduces).
 - **Linux x86-64**, NVIDIA driver supporting CUDA 13 + P2P, Docker + NVIDIA Container Toolkit, `curl`, `python3`, `bc`.
 - **~410 GiB free on fast NVMe SSD** (`hyb6mx-14t3` default):
   - `66.7 GiB`: 14 uniform `3.0 bpw` (`t3`) FITQ 1.0 `SyAv` shards from [Mbelli1/DeepSeek-V4.1-Flash-1017-FITQ-3.0bpw](https://huggingface.co/Mbelli1/DeepSeek-V4.1-Flash-1017-FITQ-3.0bpw) *(hosts all 40/40 `3.0 bpw` layers for custom mix-and-match)*
@@ -138,7 +158,7 @@ Thinking is enabled by default in DeepSeek-V4.1-Flash's chat template:
 | [`tools/`](tools/) | `download.sh`, `fetch_official_tensors.py`, `make_hybrid.py` (multi-preset: `hyb6mx-14t3`, `hyb6mx-dropL35`, `r1-fitq33`, `all40-t3`, `r1-all-tc`), `quantization_config.json`, `smoke.py`, `p2p_check.sh` |
 | [`encode/`](encode/) | Full FITQ 1.0 `SyAv` two-sided pipeline + bit-exact `fitq_upstream_speedups.patch` ([`encode/fitq/`](encode/fitq/)) and legacy A4NX scripts ([`encode/README.md`](encode/README.md)) |
 | [`docs/architecture.md`](docs/architecture.md) | Deep dive into TP3 padding, FITQ `cb=5` (`keys 261/262/357`) & `svh` packing, MXFP4 determinism/fast-decode, and fair scheduling |
-| [`docs/benchmarks.md`](docs/benchmarks.md) | Full 6-round shootout (`hyb6mx-14t3` → `all40-t3`), 4-stage FITQ progression, HumanEval, speed, and stability tables |
+| [`docs/benchmarks.md`](docs/benchmarks.md) | Full 6-round shootout (`hyb6mx-14t3` → `all40-t3`), 4-stage FITQ progression, HumanEval, speed, stability, and PCIe Gen3 → Gen4 link-upgrade deltas |
 | [`NOTICE.md`](NOTICE.md) | Complete upstream credits, pinned SHAs, and licences (MIT / Apache-2.0 / AGPL-3.0-only) |
 
 ## Acknowledgements
