@@ -16,7 +16,11 @@ Every routed-expert layer runs on Tensor Cores (**0 `mul1` layers**):
 
 ## Headline Results (v3 `hyb6mx-14t3` vs v2 `r1-fitq33` vs v1 `r1-all-tc`)
 
-Measured on **3× NVIDIA GA100 flashed/unlocked to A100 80GB PCIe** (`10de:20b5`, `81,920 MiB`, VBIOS `92.00.A0.00.03`; `sm_80`, `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; PCIe **P2P enabled**) on an AMD EPYC 7V12 host. The tables below were recorded while the host ran the **PCIe Gen3** x16/x16/x4 Supermicro `H11SSL-i`; the same host is now on a **PCIe Gen4** x16/x16/x4 Tyan `S8030GM2NE` (see the Gen4 section below the table) *(note: stock 74-SM / 170–180 W CMP 170HX cards will score lower in proportion to SM count and clocks)*:
+Measured on **3× NVIDIA GA100 flashed/unlocked to A100 80GB PCIe** (`10de:20b5`, `81,920 MiB`, VBIOS `92.00.A0.00.03`; `sm_80`, `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; PCIe **P2P enabled**) on an AMD EPYC 7V12 host *(note: stock 74-SM / 170–180 W CMP 170HX cards will score lower in proportion to SM count and clocks)*.
+
+The host now runs the **PCIe Gen4** Tyan `S8030GM2NE` (x16/x16/x4); it previously ran the **Gen3** Supermicro `H11SSL-i`. Quality, capacity and the v3-vs-v2-vs-v1 comparison were measured on the Gen3 board; **decode and prefill speed under the current Gen4 rig** is the second table.
+
+### Quality & capacity (checkpoint properties; measured on the Gen3 board, not re-measured on Gen4)
 
 | Metric | **v3 `hyb6mx-14t3` (Default)** | v2 `r1-fitq33` | v1 `r1-all-tc` (A4NX) | Notes |
 |---|---:|---:|---:|---|
@@ -24,30 +28,34 @@ Measured on **3× NVIDIA GA100 flashed/unlocked to A100 80GB PCIe** (`10de:20b5`
 | **Top-1 agreement / NLL / Misses** (`orig 0.1780`) | **`96.8%` / `0.2080` / `57`** | `96.6%` / `0.2081` / `67` | `96.3%` / `0.2148` / `69` | `code 99.1%`, **`prose 93.7%`**, **`tech 97.0%`** |
 | **Domain KL** (`code / prose / tech`) | **`0.0054 / 0.0777 / 0.0145`** | `0.0062 / 0.0816 / 0.0154` | `0.0075 / 0.0936 / 0.0187` | Individually significant win vs v2 in **all 3 domains** |
 | **Run-to-run repeatability** (A vs B) | **`+0.000000`** | `+0.000000` | `+0.000000` | Bit-exact (`DSV41_MXFP4_DET=1`) |
-| **HumanEval** (164 problems, greedy) | **`96.95%` (`159/164`)** | `96.34%` (`158/164`) | `96.34%` (`158/164`) | **`396.4 tok/s`** aggregate (`207 s`, `82,060` tokens) |
-| **Decode 1 user** (MIA: struct / code / prose) | **`374.7 / 280.0 / 183.9 tok/s`** | `375.0 / 278.2 / 185.3 tok/s` | `375.3 / 283.6 / 188.6 tok/s` | Labbench 400-tok: **`374.4 / 332.2 / 189.7 tok/s`** (`+9.7` prose!) |
-| **Decode 4 users** (MIA per-user: struct / code / prose) | **`190.1 / 142.7 / 101.8 tok/s`** | `183.8 / 140.6 / 99.5 tok/s` | `183.5 / 138.8 / 103.9 tok/s` | Aggregate: **`673.8 / 296.6 / 371.1 tok/s`** *(code finished in 239 tok)* |
-| **Prefill 50K cold** (median of 3) | **`1,799 tok/s`** | `1,892 tok/s` | `2,000 tok/s` | `27.81 s` (`+1.4 s` vs v2 with 8 more `t3` layers) |
-| **Mixed 1 decode + 50K prefill** (`mixtest`) | **`76.0 tok/s`** + **`508 tok/s`** read | `114.6 tok/s` + `666 tok/s` read | `110.7 tok/s` + `658 tok/s` read | `9000/9000` tokens, pauses `[0.28, 0.29, 0.29] s`, `0` errors, `0` Xids |
+| **HumanEval** (164 problems, greedy) | **`96.95%` (`159/164`)** | `96.34%` (`158/164`) | `96.34%` (`158/164`) | Accuracy; v3 aggregate `396.4 tok/s` (`207 s`, `82,060` tokens) measured on Gen3 |
 | **KV cache capacity** | **`1,049,935 tokens`** | `1,344,302 tokens` | `1,344,302 tokens` | `72.11 GiB` weights + `1.99 GiB` KV/card (**`2.00×`** at `524K`) |
 | **Multimodal image check** (`256×256` PNG) | **Pass (`0.37 s`)** | Pass (`0.37 s`) | Pass (`0.42 s`) | Host-offloaded BF16 vision tower + aligner |
 
+### Decode & prefill speed on the current rig (Gen4 vs Gen3)
+
+Both columns are the **same checkpoint** (`hyb6mx-14t3`) on the **same image** (`vllm-ampere-next:prod-20261209`), so the delta is purely the **PCIe Gen3 → Gen4 link upgrade** (`8.0 → 16.0 GT/s`): cards, weights, preset and tuning were untouched. `nvidia-smi topo -p2p r` reads `OK` on all three pairs, ECC is enabled with `0` uncorrectable errors, and the boot plus the benchmark run carried **`0` NVRM Xids**.
+
+| Workload | Gen3 `H11SSL-i` | **Gen4 `S8030GM2NE` (current rig)** | Δ |
+|---|---:|---:|---:|
+| **Labbench structured**, 1u | `369.6` | **`398.9 tok/s`** | **`+7.9%`** |
+| **Labbench code**, 1u | `354.5` | **`370.5 tok/s`** | **`+4.5%`** |
+| **Labbench prose**, 1u | `192.0` | **`194.8 tok/s`** | **`+1.5%`** |
+| **MIA structured**, 1u | `370.2` (`16.09 ms/step`) | **`396.9 tok/s`** (`15.00 ms/step`) | **`+7.2%`** (`-6.7%` step ms) |
+| **MIA code**, 1u | `282.4` (`16.64 ms/step`) | **`269.1 tok/s`** (`15.23 ms/step`) | `-4.7%` tok/s, **`-8.5%`** step ms |
+| **MIA prose**, 1u | `202.0` (`15.80 ms/step`) | **`194.2 tok/s`** (`14.68 ms/step`) | `-3.9%` tok/s, **`-7.1%`** step ms |
+| **MIA structured**, 4u (per-user / aggregate) | `204.9` / `691.7` (`7.26 ms`) | **`246.3` / `794.4 tok/s`** (`6.04 ms`) | **`+20.2%` /u · `+14.8%` agg** |
+| **MIA code**, 4u (per-user / aggregate) | `158.9` / `288.8` (`7.02 ms`) | **`190.3` / `302.9 tok/s`** (`6.17 ms`) | **`+19.8%` /u · `+4.9%` agg** |
+| **MIA prose**, 4u (per-user / aggregate) | `97.5` / `354.0` (`7.69 ms`) | **`124.6` / `431.6 tok/s`** (`6.32 ms`) | **`+27.8%` /u · `+21.9%` agg** |
+| **50K cold prefill** (`war-and-peace`, median of 3) | `2,949 tok/s` (`18.99 / 15.33 s`) | **`4,318 tok/s`** (`11.53 / 11.59 s`) | **`+46.4%`** |
+
+- **Why 1u MIA code/prose `tok/s` dip while every step got faster:** per-draft-step latency improved on both (`-8.5%` / `-7.1%`), but greedy `temperature=0` trajectories shifted slightly under the new GPU rank order — acceptance fell `0.76 → 0.63` (code) and `0.44 → 0.37` (prose), so fewer tokens land per step. Structured decode and all `4u` cases improved on both metrics.
+- **Not re-run on Gen4:** KL/top-1/domain KL, HumanEval accuracy, KV capacity, multimodal check, and the mixed 1-generator + 50K-reader `mixtest` (Gen3: `76.0 tok/s` decode + `508 tok/s` read, `9000/9000` tokens, `0` errors).
+- **This repo's own v3 image on the Gen3 board** measured Labbench `374.4 / 332.2 / 189.7`, MIA `374.7 / 280.0 / 183.9`, and 50K prefill `1,799 tok/s` (see `docs/benchmarks.md` for the full v3/v2/v1 Gen3 tables).
+
 ### PCIe Gen3 → Gen4 (`Tyan S8030GM2NE`, 2026-12-12)
 
-The host board was swapped from the Supermicro `H11SSL-i` (PCIe **Gen3**, x16/x16/x4) to a Tyan `S8030GM2NE` (PCIe **Gen4**, x16/x16/x4). Cards, weights, preset and tuning were unchanged — only the links changed, from `8.0` to `16.0 GT/s`. `nvidia-smi topo -p2p r` reads `OK` on all three pairs, ECC is enabled with 0 uncorrectable errors, and the whole boot plus benchmark run carried **0 NVRM Xids**.
-
-These numbers were measured on the successor `vllm-ampere-next` image (`prod-20261209`) with this same TP3 `hyb6mx-14t3` checkpoint, using that stack's own Gen3 `live-cutover` run as the baseline, so treat them as **the PCIe-link effect on this checkpoint** rather than absolute scores for the `ds41-cmp170hx` / `ds41-flash-3x80gb` image (whose v3 Gen3 numbers are the table above).
-
-| Metric | Gen3 `H11SSL-i` | Gen4 `S8030GM2NE` | Change |
-|---|---:|---:|---:|
-| **1u Labbench structured** | `369.6` | **`398.9 tok/s`** | **`+7.9%`** |
-| **1u Labbench code** | `354.5` | **`370.5 tok/s`** | **`+4.5%`** |
-| **1u Labbench prose** | `192.0` | **`194.8 tok/s`** | **`+1.5%`** |
-| **1u MIA structured** | `370.2` | **`396.9 tok/s`** (`15.00 ms/step`) | **`+7.2%`** (`-6.7%` step ms) |
-| **4u MIA structured** (agg / per-user) | `691.7` / `204.9` | **`794.4` / `246.3 tok/s`** (`6.04 ms/step`) | **`+14.8%` agg / `+20.2%` per-user** |
-| **4u MIA code** (agg / per-user) | `288.8` / `158.9` | **`302.9` / `190.3 tok/s`** (`6.17 ms/step`) | **`+4.9%` agg / `+19.8%` per-user** |
-| **4u MIA prose** (agg / per-user) | `354.0` / `97.5` | **`431.6` / `124.6 tok/s`** (`6.32 ms/step`) | **`+21.9%` agg / `+27.8%` per-user** |
-| **50K cold prefill** (`war-and-peace`, median of 3) | `2,949 tok/s` (`18.99 / 15.33 s`) | **`4,318 tok/s`** (`11.53 / 11.59 s`) | **`+46.4%`** |
+The host board was swapped from the Supermicro `H11SSL-i` (PCIe **Gen3**) to a Tyan `S8030GM2NE` (PCIe **Gen4**). Numerically the per-user `4u` gains are the clearest signal because they isolate the all-reduce wait: structured `204.9 → 246.3`, code `158.9 → 190.3`, prose `97.5 → 124.6 tok/s` (`+20.2% / +19.8% / +27.8%`), with step latency down `-12.1%` … `-17.8%` (`7.26 → 6.04`, `7.02 → 6.17`, `7.69 → 6.32 ms`).
 
 - **Link width is now the only remaining lever:** one card (`0000:01:00.0`, serial `1322921014934`) still negotiates **Gen4 x4** because it lacks the 12× `0201` lane capacitors on lanes 4–15. It carries `~54.6 GB` of all-reduce traffic per 50K prefill, so fitting those capacitors is projected at **`~5,400–5,900 tok/s`** 50K prefill (`+25–35%`), `410+ tok/s` 1u and `830+ tok/s` 4u aggregate.
 - **Full analysis & raw receipts:** [`vllm-ampere-next/S8030_GEN4_RESULTS.md`](https://github.com/mattbelli/cmp-llm-lab/blob/main/vllm-ampere-next/S8030_GEN4_RESULTS.md) and [`results/s8030-gen4-20261211/`](https://github.com/mattbelli/cmp-llm-lab/tree/main/results/s8030-gen4-20261211) in `cmp-llm-lab`.
