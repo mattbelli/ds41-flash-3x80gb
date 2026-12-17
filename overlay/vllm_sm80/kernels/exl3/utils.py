@@ -24,12 +24,11 @@ _DTYPE_BYTES = {
 # store (hybrid.py); plain EXL3 checkpoints hold none.
 _FP8_DTYPE_BYTES = {"F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1}
 _MARKERS = {"mcg": (1, 0xCBAC1FED), "mul1": (2, 0x83DCD12D)}
-# A4NX / FITQ 1.0 SyAv suffix carries either A4NX (0x83DCD12D -> codebook 4)
-# or FITQ SyAv (0x46495451 = "FITQ" -> codebook 5) in its I32 scalar marker.
-_A4NX_MARKERS = {
-    0x83DCD12D: 4,
-    0x46495451: 5,
-}
+# FITQ 1.0 canonical marker suffix is `.fitq` (I32 = 0x46495451 = "FITQ").
+# The `.a4nx` suffix is retained strictly as a read-only alias for existing
+# FITQ safetensors shards when (and only when) its I32 payload is 0x46495451;
+# legacy A4NX (0x83DCD12D / codebook 4) is explicitly refused.
+_FITQ_MARKER_SUFFIXES = ("fitq", "a4nx")
 PLE_AUXILIARIES = (
     "head_bias",
     "head_offsets",
@@ -94,10 +93,13 @@ def read_metadata(path: Path) -> dict[str, str]:
     return metadata
 
 
-def read_headers(
+def _read_headers_and_meta(
     path: Path, dtype_bytes: dict[str, int] = _DTYPE_BYTES
-) -> dict[str, TensorHeader]:
+) -> tuple[dict[str, TensorHeader], dict[str, str]]:
     header, start, size = _read_header(path)
+    metadata = header.get("__metadata__", {})
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Invalid safetensors metadata: {path.name}")
     tensors = {}
     for name, entry in header.items():
         if name == "__metadata__":
@@ -123,7 +125,13 @@ def read_headers(
         end = tensor.data_offsets[1]
     if start + end != size:
         raise ValueError(f"Unaccounted safetensors payload: {path.name}")
-    return tensors
+    return tensors, metadata
+
+
+def read_headers(
+    path: Path, dtype_bytes: dict[str, int] = _DTYPE_BYTES
+) -> dict[str, TensorHeader]:
+    return _read_headers_and_meta(path, dtype_bytes)[0]
 
 
 @dataclass(frozen=True)
@@ -134,6 +142,10 @@ class PackedMatrix:
     bits_x2: int
     codebook: int
     marker: str
+    code: str | None = None
+    rot_in: int = 128
+    rot_out: int = 128
+    unit: float | None = None
 
     @property
     def keys(self) -> tuple[str, ...]:
@@ -199,6 +211,7 @@ class Exl3Manifest:
         self.matrices: dict[str, PackedMatrix] = {}
         self.unused: dict[str, str] = {}
         self.unselected = 0
+        self._file_metadata: dict[Path, dict[str, str]] = {}
         paths = sorted(self.directory.glob("*.safetensors"))
         if not paths:
             raise ValueError("EXL3 requires local safetensors checkpoint files")
@@ -217,7 +230,9 @@ class Exl3Manifest:
         if select_by_index:
             dtype_bytes = _DTYPE_BYTES | _FP8_DTYPE_BYTES
         for path in paths:
-            for name, tensor in read_headers(path, dtype_bytes).items():
+            file_tensors, file_meta = _read_headers_and_meta(path, dtype_bytes)
+            self._file_metadata[path] = file_meta
+            for name, tensor in file_tensors.items():
                 if select_by_index and entries.get(name) != path.name:
                     self.unselected += 1
                     continue
@@ -242,7 +257,7 @@ class Exl3Manifest:
             self.matrices[prefix] = self._matrix(prefix, tensor)
         packed_keys = {k for matrix in self.matrices.values() for k in matrix.keys}
         for name in self.tensors:
-            if name.endswith((".suh", ".svh", ".mcg", ".mul1", ".a4nx")):
+            if name.endswith((".suh", ".svh", ".mcg", ".mul1", ".fitq", ".a4nx")):
                 if name not in packed_keys:
                     raise ValueError(f"Orphan EXL3 quantization tensor: {name}")
             if (
@@ -278,28 +293,53 @@ class Exl3Manifest:
             raise ValueError(f"Invalid EXL3 tile geometry: {prefix}")
         self.expect(f"{prefix}.suh", "F16", (k,))
         self.expect(f"{prefix}.svh", "F16", (n,))
-        all_marker_names = (*_MARKERS, "a4nx")
+        all_marker_names = (*_MARKERS, *_FITQ_MARKER_SUFFIXES)
         markers = [m for m in all_marker_names if f"{prefix}.{m}" in self.tensors]
         if len(markers) != 1:
-            raise ValueError(f"Missing/conflicting EXL3 codebook: {prefix}")
+            raise ValueError(f"Missing/conflicting EXL3/FITQ codebook: {prefix}")
         marker = markers[0]
         header = self.expect(f"{prefix}.{marker}", "I32", ())
         raw_val = struct.unpack("<I", header.read_bytes())[0]
-        if marker == "a4nx":
-            codebook = _A4NX_MARKERS.get(raw_val)
-            if codebook is None:
-                raise ValueError(
-                    f"Unsupported A4NX/FITQ codebook marker 0x{raw_val:08x}: {prefix}"
-                )
-        else:
-            codebook, value = _MARKERS[marker]
-            if raw_val != value:
-                raise ValueError(f"Unsupported EXL3 codebook multiplier: {prefix}")
         bits_x2 = stride // 8
-        valid_rate = (
-            (codebook in (4, 5) and bits_x2 in (5, 6))
-            or (codebook in (1, 2) and bits_x2 in range(2, 17, 2))
-            or (codebook == 2 and bits_x2 in (3, 5, 7))
+        if marker in _FITQ_MARKER_SUFFIXES:
+            from vllm_sm80.kernels.fitq.spec import (
+                CODEBOOK_FITQ,
+                FITQ_MARKER_U32,
+                LEGACY_A4NX_MARKER_U32,
+                VALID_BITS_X2,
+                code_from_bits_x2,
+                parse_shard_fitq_meta,
+            )
+
+            if raw_val == LEGACY_A4NX_MARKER_U32:
+                raise ValueError(
+                    f"Legacy A4NX (0x{raw_val:08x}) is no longer supported; "
+                    f"only FITQ 1.0 (0x{FITQ_MARKER_U32:08x}) is accepted: {prefix}"
+                )
+            if raw_val != FITQ_MARKER_U32:
+                raise ValueError(
+                    f"Unsupported FITQ codebook marker 0x{raw_val:08x}: {prefix}"
+                )
+            if bits_x2 not in VALID_BITS_X2:
+                raise ValueError(
+                    f"Unsupported FITQ 1.0 bitrate bits_x2={bits_x2}: {prefix}"
+                )
+            codebook = CODEBOOK_FITQ
+            spec = code_from_bits_x2(bits_x2)
+            rot_in, rot_out, unit = parse_shard_fitq_meta(
+                self._file_metadata.get(trellis.path), prefix, spec
+            )
+            if f"{prefix}.weight" in self.tensors:
+                raise ValueError(f"Conflicting dense and FITQ weights: {prefix}")
+            return PackedMatrix(
+                prefix, k, n, bits_x2, codebook, marker,
+                code=spec.name, rot_in=rot_in, rot_out=rot_out, unit=unit,
+            )
+        codebook, value = _MARKERS[marker]
+        if raw_val != value:
+            raise ValueError(f"Unsupported EXL3 codebook multiplier: {prefix}")
+        valid_rate = (codebook in (1, 2) and bits_x2 in range(2, 17, 2)) or (
+            codebook == 2 and bits_x2 in (3, 5, 7)
         )
         if not valid_rate:
             raise ValueError(f"Unsupported EXL3 bitrate/codebook: {prefix}")

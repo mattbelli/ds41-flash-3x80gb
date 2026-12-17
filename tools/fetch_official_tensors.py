@@ -4,7 +4,7 @@
     MXFP4 DSpark MTP drafter): ~17.5 GiB
   - native MXFP4 routed experts for the requested MXFP4 layers (~6.72 GiB/layer):
       * hyb6mx-14t3 / hyb6mx-dropL35 (6 layers: 9,24,25,26,28,29): ~40.4 GiB (~57.9 GiB total)
-      * r1-fitq33 / r1-all-tc       (7 layers: 9,24,25,26,28,29,35): ~47.1 GiB (~64.6 GiB total)
+      * r1-fitq33                   (7 layers: 9,24,25,26,28,29,35): ~47.1 GiB (~64.6 GiB total)
       * all40-t3                    (0 layers): 0 GiB (~17.5 GiB total)
   - tokenizer, encoding/, chat_template.jinja, config.json, LICENSE
 

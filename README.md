@@ -1,24 +1,43 @@
-# DeepSeek-V4.1-Flash-1017 on 3× 80 GB CMP 170HX / A100 PCIe (TP3, v4 V2 Engine)
+# DeepSeek-V4.1-Flash on 3× 80 GB CMP 170HX / A100 PCIe (TP3, v5)
 
-Serve [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) on **three 80 GB `sm_80` cards** (unlocked/flashed NVIDIA CMP 170HX or A100 80GB PCIe) in **Tensor Parallel 3 (TP3)** with an OpenAI-compatible API: **524,288-token context**, tool calls, reasoning, multimodal image input, DSpark speculative decoding (`N=5`) with Gen4-calibrated adaptive depth, NVMe-streamed Engram tables, optional **CPU RAM KV cache offloading**, and **bit-exact run-to-run repeatability**.
+Serve [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (and compatible [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) FITQ 1.0 hybrids) on **three 80 GB `sm_80` cards** (unlocked/flashed NVIDIA CMP 170HX or A100 80GB PCIe) in **Tensor Parallel 3 (TP3)** with an OpenAI-compatible API: **524,288-token context**, tool calls, reasoning, multimodal image input, DSpark speculative decoding (`N=5`) with Gen4-calibrated adaptive depth, NVMe-streamed Engram tables, optional **CPU RAM KV cache offloading**, and **bit-exact run-to-run repeatability**.
 
-**v4 (modern vLLM `0.35.0` V2 engine + `vllm-sm80`)** replaces the legacy V1 `patches/` stack (`VLLM_USE_V2_MODEL_RUNNER=0`) with the full V2 runtime (`kprinssu/vllm-170hx` `e08c147b9` + Morrowmake `vllm-sm80` `8b9ac040c` + our compiled `csrc_ext/` CUDA kernels and `overlay/` TP3 pillars) — **eliminating the `AGPL-3.0-only` `vllm-exl3` dependency** (now 100% Apache-2.0 / MIT), boosting **50K cold prefill `2.40×`** (`1,799 → 4,318 tok/s` on Gen4), reaching **`399.1 / 370.1 / 205.2 tok/s`** (`labbench-1u`) and **`808.8 / 318.5 / 411.7 tok/s`** (`4u MIA` aggregate), fixing masked-row `cap_drafts` rejection in DSpark adaptive depth, and adding native V2 `OffloadingConnector` CPU RAM KV tiering (`KV_OFFLOAD_GB=32`).
+**v5 (standalone FITQ 1.0 ABI v2, zero A4NX runtime)** replaces the legacy `_a4nx_ds41_C` extension and `a4nx` runtime ties with a clean, standalone **`_fitq_sm80_C.so`** CUDA extension built on top of the vLLM `0.35.0` V2 engine (`kprinssu/vllm-170hx` `e08c147b9` + Morrowmake `vllm-sm80` `8b9ac040c` + `csrc_ext/` + `overlay/`, 100% Apache-2.0 / MIT):
+- **Full FITQ 1.0 coverage:** all 7 codes (**`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`**) plus mixed gate/up vs down projections (`t2p5dt3`), and input Hadamard sizes **`rot_in ∈ {128, 256, 512, 1024}`** (`rot_out=128`) across `I ∈ {512, 640, 768}`.
+- **Lower VRAM & faster MoE kernels:** workspace shrinks from **`552.4 → 250.0 MiB/card`** at TP3 `I=768` (**`-302.4 MiB/card`** saved unconditionally), auto-detected shared `gate_up` `suh` deduplication (`FITQ_DEDUP_SUH=1`) frees **`7.49 MiB/layer`** (up to `~255 MiB/card` across 34 FITQ layers) and removes duplicate operand staging, and all **`126/126` `i8` GEMMs** (`≤ 128` regs) + **`26/26` core kernels** compile with **0 register spills**. Single-layer `L00` (`t2p5dt3`, L2-flushed, `I=768`) runs **`1.03–1.19×` faster** than legacy `_a4nx_ds41_C` (`1.162×` at `rows=1`, `1.191×` at `rows=2048`), with exact `FORMAT.md §9.2` FP32→INT8 activation quantization.
+- **Direct `.fitq` streaming importer & runtime fixes:** [`tools/import_fitq_shards.py`](tools/import_fitq_shards.py) streams selected layers over HTTP Range from any FITQ 1.0 `.fitq` container with SHA-256 verification; `DSV41_FAIR_CHUNK` defaults to **`1024`** (up from `256`); plain-tensor loading is batched; CPU KV offload pins in serialized `256 MiB` chunks (fixing `nvidia-open` pinning contention); and `mxfp4_fast` zeros masked adaptive-depth outputs after activation.
+- **No A4NX runtime:** `csrc_ext/a4nx/`, `a4nx_fitq.py`, and the legacy v1 `r1-all-tc` preset (`codebook 4`) have been removed. Existing 1017 FITQ 1.0 shards that store the `0x46495451` marker under a `.a4nx` tensor suffix remain accepted automatically (read-only alias), alongside canonical `.fitq` shards.
 
-The default checkpoint remains **`hyb6mx-14t3`** (**KL `0.0307`**, **HumanEval `159/164` (`96.95%`)**). Prefer extra GPU KV headroom (`hyb6mx-dropL35`), a single custom HF repo (`r1-fitq33`, `all40-t3`), or legacy v1 A4NX (`r1-all-tc`)? Switch presets with one line in `.env` (`WEIGHT_PRESET=...`).
+The default downloadable 1017 checkpoint remains **`hyb6mx-14t3`** (**KL `0.0307`**, **HumanEval `159/164` (`96.95%`)**). Prefer extra GPU KV headroom (`hyb6mx-dropL35`) or a single custom HF repo (`r1-fitq33`, `all40-t3`)? Switch presets with one line in `.env` (`WEIGHT_PRESET=...`).
 
 Every routed-expert layer runs on Tensor Cores (**0 `mul1` layers**):
 - **6 native MXFP4 layers** (`L9, 24, 25, 26, 28, 29`) — exact original `4.25 bpw` weights on the 6 core sensitivity/prose-anchor layers, served by our `sm_80` weight-streaming fast-decode kernel (`M ≤ 32`, `_dsv41_mxfp4_fast_C`) and deterministic data-parallel Marlin kernel (`M > 32`, `_mxfix_C`).
-- **14 uniform FITQ 1.0 `SyAv` `t3` (`3.0 bpw`) layers** (`L21, 22, 23, 27, 30–39`) — INT8 Tensor Core `L=32` tail-biting trellis weights (`key 262`, `cb=5`, `_a4nx_ds41_C`, 0 register spills).
-- **20 split-projection FITQ 1.0 `SyAv` `t2p5dt3` (`2.5d3.0`) layers** (`L0–8, 10–20`) — **2.5 bpw (`t2p5`) on gate/up (`w1`/`w3`), 3.0 bpw (`t3`) on down (`w2`)** (`2.67 bpw` effective, `key 357`, `cb=5`).
+- **14 uniform FITQ 1.0 `SyAv` `t3` (`3.0 bpw`) layers** (`L21, 22, 23, 27, 30–39`) — INT8 Tensor Core `L=32` tail-biting trellis weights (`_fitq_sm80_C`, ABI v2, 0 `i8` spills).
+- **20 split-projection FITQ 1.0 `SyAv` `t2p5dt3` (`2.5d3.0`) layers** (`L0–8, 10–20`) — **2.5 bpw (`t2p5`) on gate/up (`w1`/`w3`), 3.0 bpw (`t3`) on down (`w2`)** (`2.67 bpw` effective, `_fitq_sm80_C`).
 - **Dense weights & LM head:** kept at **original native FP8** via 1.004 B/param `PackedFp8GemvMxfp8LinearMethod` (`VLLM_DSV41_MXFP8_LINEAR_MODE=fp8_gemv`).
 - **DSpark MTP drafter:** kept at **original native MXFP4**, with `cap_drafts`-verified adaptive depth.
 - **Vision tower:** BF16 offloaded to pinned host RAM (`0.904 GiB`/card freed, `0 B` GPU VRAM at rest) and uploaded on demand for image calls.
 
-## Headline Results (v4 V2 Engine, `hyb6mx-14t3`)
+## Headline Results (V2 Engine)
 
 Measured on **3× NVIDIA GA100 flashed/unlocked to A100 80GB PCIe** (`10de:20b5`, `81,920 MiB`, VBIOS `92.00.A0.00.03`; `sm_80`, `126 / 122 / 110 SMs`, `300 W` power limit, `1605 MHz` max core / `1512 MHz` mem; PCIe **Gen4** Tyan `S8030GM2NE`, x16/x16/x4, **P2P enabled**) on an AMD EPYC 7V12 host *(stock 74-SM / 170–180 W CMP 170HX cards will score lower in proportion to SM count and clocks)*. `0` volatile ECC errors, `0` NVRM Xids.
 
-### v4 Decode, Prefill & Stability (Current Gen4 Rig, `prod-20261212` Parity)
+### v5 Standalone FITQ 1.0 Kernel Gains (`_fitq_sm80_C` ABI v2 vs Legacy `_a4nx_ds41_C`)
+
+Direct L2-flushed single-layer MoE comparison on real `L00` (`t2p5dt3` H128, `I=768`, TP3, uniform routing, A100 80GB):
+
+| Metric / Batch (`L00`, `I=768`) | Legacy `_a4nx_ds41_C` (v4) | **Standalone `_fitq_sm80_C` (v5)** | Delta |
+|---|---:|---:|---:|
+| Workspace VRAM (`FITQ_PREFILL_ROWS=2048`) | `552.4 MiB` | **`250.0 MiB`** | **`−302.4 MiB/card`** |
+| Shared `gate_up` `suh` dedup (`FITQ_DEDUP_SUH=1`) | — | Auto per layer | **`−7.49 MiB/layer`** |
+| `rows=1` (decode) | `0.088 ms` | **`0.076 ms`** | **`1.162×`** (`max_diff=0.0`) |
+| `rows=8` (decode) | `0.203 ms` | **`0.182 ms`** | **`1.112×`** |
+| `rows=1024` (prefill) | `1.696 ms` | **`1.506 ms`** | **`1.126×`** |
+| `rows=2048` (prefill) | `2.391 ms` | **`2.007 ms`** | **`1.191×`** |
+
+### DeepSeek-V4.1-Flash-1017 Baseline (`hyb6mx-14t3`, v4 Measured)
+
+*The full-model 1017 `hyb6mx-14t3` suite below was measured on the v4 V2 engine (`prod-20261212`) and was not re-run on v5. On v5, the same checkpoint keeps the identical V2/all-reduce/MXFP4 path while picking up the `_fitq_sm80_C` speedup above, `−302.4 MiB/card` workspace, `−7.49 MiB/layer` on layers with identical `gate_up` `suh` (up to `~0.54 GiB/card` total = `~164K` extra BF16 GPU KV tokens), and `DSV41_FAIR_CHUNK=1024`.*
 
 | Benchmark (`hyb6mx-14t3`, `KV_OFFLOAD_GB=32`) | **v4 (V2, Gen4 `S8030`)** | Legacy v3 (V1, Gen3 `H11SSL`) | Notes |
 |---|---:|---:|---|
@@ -35,19 +54,33 @@ Measured on **3× NVIDIA GA100 flashed/unlocked to A100 80GB PCIe** (`10de:20b5`
 
 *50K cold prefill (`4,318 tok/s`) was measured on the identical V2 prefill path (`prod-20261209`, runs `3,459 / 4,340 / 4,318`). See [docs/benchmarks.md](docs/benchmarks.md) for the apples-to-apples PCIe Gen3 → Gen4 link-upgrade delta table (`+7.9%` 1u structured, `+20–28%` 4u per-user, `+29.9%` 50K prefill) and why fitting the 12× `0201` capacitors on the remaining x4 card is projected at `~5,400–5,900 tok/s` 50K prefill.*
 
-### Quality & Checkpoint Presets (`WEIGHT_PRESET` in `.env`)
+### Quality & Checkpoint Presets (`WEIGHT_PRESET` in `.env`, 1017)
 
-Checkpoint quality & HumanEval were measured against the official DeepSeek-V4.1-Flash API (40 texts, `13,753` positions, `vllm_agree.py --k 100`) on the v3 Gen3 engine (identical weights). All presets share the same v4 Docker image and reuse downloaded shards when switching:
+Checkpoint quality & HumanEval were measured against the official DeepSeek-V4.1-Flash-1017 API (40 texts, `13,753` positions, `vllm_agree.py --k 100`) on the v3 Gen3 engine (identical weights). All presets share the same v5 Docker image and reuse downloaded shards when switching:
 
 | `WEIGHT_PRESET` | Mix (`MXFP4 / t3 / 2.5d3`) | Overall KL | Code / Tech / **Prose KL** | HumanEval | Best For |
 |---|---|---:|---:|---:|---|
 | **`hyb6mx-14t3`** *(default)* | `6 / 14 / 20` | **`0.0307`** | `0.0054 / 0.0145 /` **`0.0777`** | **`96.95%` (`159/164`)** | **Best overall & prose quality** (`+0.000000` repeatability) |
 | `hyb6mx-dropL35` | `6 / 10 / 24` | `0.0324` | `0.0059 / 0.0153 / 0.0816` | — | **Extra GPU KV headroom** (`-0.70 GiB`/card) while beating `r1-fitq33` |
-| `r1-fitq33` *(v2)* | `7 / 6 / 27` | `0.0325` | `0.0062 / 0.0154 / 0.0816` | `96.34%` (`158/164`) | Single custom HF repo (`...-FITQ-3.0bpw-3x80GB`) |
+| `r1-fitq33` | `7 / 6 / 27` | `0.0325` | `0.0062 / 0.0154 / 0.0816` | `96.34%` (`158/164`) | Single custom HF repo (`...-FITQ-3.0bpw-3x80GB`) |
 | `all40-t3` | `0 / 40 / 0` | `0.0359` | **`0.0051`** `/ 0.0158 / 0.0935` | — | Single pure `3.0 bpw` repo (`...-FITQ-3.0bpw`, minimal official pull) |
-| `r1-all-tc` *(v1 A4NX)* | `7 / 6 / 27` A4NX | `0.0378` | `0.0075 / 0.0187 / 0.0936` | `96.34%` (`158/164`) | Legacy v1 A4NX compatibility (`WEIGHT_FORMAT=a4nx`) |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for the full 6-round shootout and historical progression from stock `mul1` (`0.0453`) → v1 A4NX (`0.0378`) → v2 `r1-fitq33` (`0.0325`) → `hyb6mx-14t3` (`0.0307`).
+*Legacy v1 A4NX (`r1-all-tc`, KL `0.0378`) is no longer supported in v5. See [docs/benchmarks.md](docs/benchmarks.md) for the full 6-round shootout, historical progression from stock `mul1` (`0.0453`) → v1 A4NX (`0.0378`) → `r1-fitq33` (`0.0325`) → `hyb6mx-14t3` (`0.0307`), and full **DeepSeek-V4.1-Flash-1214** qualification numbers.*
+
+### DeepSeek-V4.1-Flash-1214 & FITQ `t3` (`rot_in=1024`) Qualification *(Optional +2× V100 Sidecar Rig)*
+
+Because `_fitq_sm80_C` supports arbitrary FITQ 1.0 `.fitq` containers (including `rot_in=1024` Hadamard rotations) without custom patches, v5 was also qualified end-to-end on **DeepSeek-V4.1-Flash-1214** against the official 1214 API (40 texts, `13,890` positions, `vllm_agree.py --path prompt --k 100`, `DSV41_FAIR_CHUNK=1024`, `gmu=0.965`). **Note:** the high-MXFP4 mixes below (`27–40` MXFP4 layers) exceed pure 3× 80 GB VRAM and were run on our expanded **3× A100 80GB + 2× V100-SXM2-32GB sidecar** host (0 CPU experts; sidecar hooks live in the lab repo, not this 3× 80 GB recipe):
+
+| 1214 Mix *(3× A100 + 2× V100 sidecar)* | Engine | Overall KL *(ref NLL `0.1753`)* | Top-1 | BF16 GPU KV (`@ 524K`) | `c=4` Agg Decode |
+|---|---|---:|---:|---|---:|
+| `40 MXFP4` *(reference)* | v4/v5 | `0.00823` | `98.2%` | — | — |
+| `32 MXFP4 + 8 t3 (H1024)` *(131K ctx)* | **v5** | **`0.00914`** | `98.0%` | `0.91 GiB` (`208,721` tok @ 131K) | — |
+| `32 MXFP4 + 8 t2p5dt3 (H128)` | v4 (`a4nx`) | `0.00984` | `97.9%` | `1.86 GiB` (`559,370` tok, `1.07×`) | `243.2 tok/s` |
+| `32 MXFP4 + 8 t2p5dt3 (H128)` | **v5** | `0.01041` *(CI straddles 0)* | `98.0%` | **`2.19 GiB` (`660,605` tok, `+101K`)** | **`265.9 tok/s`** |
+| **`28 MXFP4 + 12 t3 (H1024)`** | **v5** | **`0.01045`** | `97.9%` | **`3.42 GiB` (`1,032,267` tok, `1.97×`)** | **`261.4 tok/s`** |
+| `27 MXFP4 + 13 t3 (H1024)` | **v5** | `0.01091` | `97.9%` | `4.05 GiB` (`1,221,927` tok, `2.33×`) | `247.5 tok/s` |
+
+See [docs/benchmarks.md](docs/benchmarks.md) for the full 1214 breakdown (including per-domain KL, paired bootstrap CIs, `c=1` decode, and prefill speeds).
 
 ## Quick Start
 
@@ -60,7 +93,7 @@ cp .env.example .env
 # (Optional: set HF_TOKEN in .env for higher Hugging Face download rate limits)
 
 ./tools/download.sh     # ~398 GiB total: 34 FITQ shards + official FP8/6xMXFP4 + official Engram
-./start.sh              # builds v4 V2 image on first run (~30-45 min, CPU-only), boots TP3 engine, waits for /health
+./start.sh              # builds v5 V2 image on first run (~30-45 min, CPU-only), boots TP3 engine, waits for /health
 ./start.sh smoke        # chat + tool call + 64x64 PNG image test
 ```
 
@@ -109,8 +142,8 @@ Total checkpoint size on disk (excluding 189 GiB Engram): **`209.2 GiB` (`224.6 
 All **40/40** `t3` (`3.0 bpw`) and **27** `t2p5dt3` (`2.5d3.0`) FITQ routed-expert shards were encoded directly from DeepSeek's original `MXFP4` (`E2M1 + E8M0`) weights (never re-quantized from `mul1` or A4NX) using **Morrowmake's official FITQ 1.0 converter** ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) `ab9047b`) plus our **strictly lossless / bit-exact engineering and CUDA kernel speedups** (`1.44×` on `sm_80`, `1.87×` on V100 `sm_70`, all included in [`encode/fitq/`](encode/fitq/), [`encode/fitq/fitq_upstream_speedups.patch`](encode/fitq/fitq_upstream_speedups.patch), and [`encode/README.md`](encode/README.md)):
 
 - **Two-sided Fisher `H_out` + routed-blend `H_in` (all 40 layers):** `128` rows of a 6-domain calibration corpus (`calib-v2`, zero 12-word overlap with our 40-text KL suite) for `H_out` + `256` rows (`524,288` tokens/layer) for `H_in`.
-- **Full `1x` two-sided block LDLQ + `SyAv` trellis search:** `kS=12, keep=128` (`t3`) and `kS=10, keep=512` (`t2p5` gate/up) with zero-VRAM `svh` sign-bit packing (`+0.000 MiB` VRAM delta vs A4NX).
-- **Verification gates:** Every expert passed normative round-trip decode (`rt_max <= 2.904e-7`), `0` bad experts across all `15,360` `t3` and `10,368` `t2p5dt3` experts, and `0` register spills across all active `sm_80` FITQ `cb=5` kernels (enforced at Docker build time by `csrc_ext/verify_ext.py`).
+- **Full `1x` two-sided block LDLQ + `SyAv` trellis search:** `kS=12, keep=128` (`t3`) and `kS=10, keep=512` (`t2p5` gate/up) with zero-VRAM `svh` sign-bit packing.
+- **Verification gates:** Every expert passed normative round-trip decode (`rt_max <= 2.904e-7`), `0` bad experts across all `15,360` `t3` and `10,368` `t2p5dt3` experts, and `0` register spills across all `126/126` `i8` GEMM and `26/26` core `sm_80` FITQ 1.0 kernels (enforced at Docker build time by `csrc_ext/verify_ext.py`).
 
 ## Reasoning & Thinking Control
 
@@ -123,15 +156,15 @@ Thinking is enabled by default in DeepSeek-V4.1-Flash's chat template:
 | Path | Description |
 |---|---|
 | [`docker/Dockerfile`](docker/Dockerfile), [`docker/build.sh`](docker/build.sh), [`docker/verify_base.py`](docker/verify_base.py) | Standalone multi-stage CPU-only source build from pinned `vllm/vllm-openai:v0.35.0`, `kprinssu/vllm-170hx`, `vllm-sm80`, `LMCache 0.5.9`, `csrc_ext/`, and `overlay/` |
-| [`csrc_ext/`](csrc_ext/) | Compiled `sm_80` CUDA extensions: `a4nx/` (FITQ `cb=5` + A4NX `cb=4`, 0 spills), `mxfix/` (deterministic `-DMXFIX_DP` Marlin), `mxfp4fast/` (fast deterministic MXFP4 decode), and `verify_ext.py` |
-| [`overlay/`](overlay/) | V2 Python overlay (`vllm/` + `vllm_sm80/`): TP3 head/vocab padding, cut-through `ring3`/`kPair`/`CeRing(3)` all-reduce, `fp8_gemv` dense linear, vision host offload, fair prefill/decode chunking, and fixed DSpark `cap_drafts` / `RejectionSampler` adaptive depth |
+| [`csrc_ext/`](csrc_ext/) | Compiled `sm_80` CUDA extensions: `fitq/` (standalone FITQ 1.0 `t2..t6`, `rot_in 128..1024`, ABI v2, 0 `i8` spills), `mxfix/` (deterministic `-DMXFIX_DP` Marlin), `mxfp4fast/` (fast deterministic MXFP4 decode), and `verify_ext.py` |
+| [`overlay/`](overlay/) | V2 Python overlay (`vllm/` + `vllm_sm80/`): standalone `fitq/` runtime & `.fitq` reader, batched `exl3/loader.py`, TP3 head/vocab padding, cut-through `ring3`/`kPair`/`CeRing(3)` all-reduce, `fp8_gemv` dense linear, vision host offload, fair prefill/decode chunking, chunked/serialized CPU KV offload pinning, and fixed DSpark `cap_drafts` / `RejectionSampler` adaptive depth |
 | [`profiles/`](profiles/) | Tuned TP3 runtime profiles (`a100-tp3-serv-tuning.toml` all-reduce thresholds & Gen4-calibrated `a100-tp3-dspark-depth-policy.json`), bind-mounted read-only by `serve.sh` |
-| [`tools/`](tools/) | `download.sh`, `fetch_official_tensors.py`, `make_hybrid.py` (multi-preset), `quantization_config.json`, `smoke.py`, `p2p_check.sh` |
-| [`encode/`](encode/) | Full FITQ 1.0 `SyAv` two-sided pipeline + bit-exact `fitq_upstream_speedups.patch` ([`encode/fitq/`](encode/fitq/)) and legacy A4NX scripts ([`encode/README.md`](encode/README.md)) |
-| [`docs/architecture.md`](docs/architecture.md) | Deep dive into the v4 V2 engine, TP3 `ring3`/`CeRing(3)`, FITQ `cb=5`, deterministic MXFP4, `fp8_gemv`, and `cap_drafts` adaptive depth |
-| [`docs/benchmarks.md`](docs/benchmarks.md) | v4 Gen4 benchmarks, `temp=1.0` sampled throughput, Gen3 → Gen4 link-upgrade isolation, 6-round KL shootout, HumanEval, and memory tables |
+| [`tools/`](tools/) | `download.sh`, `fetch_official_tensors.py`, `import_fitq_shards.py` (HTTP Range `.fitq` streamer), `make_hybrid.py` (multi-preset), `quantization_config.json`, `smoke.py`, `p2p_check.sh` |
+| [`encode/`](encode/) | Full FITQ 1.0 `SyAv` two-sided pipeline + bit-exact `fitq_upstream_speedups.patch` ([`encode/fitq/`](encode/fitq/)) and archived legacy A4NX offline scripts ([`encode/README.md`](encode/README.md)) |
+| [`docs/architecture.md`](docs/architecture.md) | Deep dive into the v5 V2 engine, standalone FITQ 1.0 ABI v2, TP3 `ring3`/`CeRing(3)`, deterministic MXFP4, `fp8_gemv`, and `cap_drafts` adaptive depth |
+| [`docs/benchmarks.md`](docs/benchmarks.md) | v5 FITQ kernel & 1214 qualification numbers, v4 1017 Gen4 benchmarks, `temp=1.0` sampled throughput, Gen3 → Gen4 link-upgrade isolation, 6-round KL shootout, HumanEval, and memory tables |
 | [`NOTICE.md`](NOTICE.md) | Complete upstream credits, pinned SHAs, and permissive licences (MIT / Apache-2.0) |
 
 ## Acknowledgements
 
-This recipe stands on the shoulders of the CMP 170HX and vLLM open-source community — especially **Morrowmake** (`vllm-sm80`, `fitq` 1.0 `SyAv` codebook & two-sided Fisher converter, `dsv4_moe` MXFP4 decode & copy-engine all-reduce), **kprinssu** (`vllm-170hx` V2 fork & Hagane configs), **Alex Brandes** (A4NX codebook, encoder, and `sm_80` INT8 Tensor Core MoE kernel framework), **GNmac-lab** (CMP 170HX DS4.1 optimizations), **Curtis White** (hybrid FP8+EXL3 checkpoint layout & hidden-5120 lane shape), **turboderp** (`exllamav3`), **LMCache**, **vLLM**, and **DeepSeek**. See [NOTICE.md](NOTICE.md) for every exact commit and licence.
+This recipe stands on the shoulders of the CMP 170HX and vLLM open-source community — especially **Morrowmake** (`vllm-sm80`, `fitq` 1.0 `SyAv` codebook & two-sided Fisher converter, `dsv4_moe` MXFP4 decode & copy-engine all-reduce), **kprinssu** (`vllm-170hx` V2 fork & Hagane configs), **Alex Brandes** (original `sm_80` INT8 Tensor Core IMMA MoE kernel template & `vllm-cmp170hx` lineage), **GNmac-lab** (CMP 170HX DS4.1 optimizations), **Curtis White** (hybrid FP8+EXL3 checkpoint layout & hidden-5120 lane shape), **turboderp** (`exllamav3`), **LMCache**, **vLLM**, and **DeepSeek**. See [NOTICE.md](NOTICE.md) for every exact commit and licence.

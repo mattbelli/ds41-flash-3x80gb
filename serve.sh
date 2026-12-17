@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch DeepSeek-V4.1-Flash-1017 (v4 V2 engine: FITQ 1.0 SyAv / legacy A4NX, 0 mul1) in TP3 on 3x 80 GB sm_80.
+# Launch DeepSeek-V4.1-Flash (v5 V2 engine: standalone FITQ 1.0, 0 mul1) in TP3 on 3x 80 GB sm_80.
 # Prefer ./start.sh, which builds the image if needed and waits for /health.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -99,10 +99,11 @@ fi
 : "${VLLM_EXL3_FAST_LOAD=1}"
 : "${VLLM_EXL3_EXPERTS_CONTIGUOUS=1}"
 
-# Pillar 1: FITQ 1.0 SyAv (cb=5) / A4NX (cb=4) INT8/H128 routed experts
-: "${A4NX_ACT=i8}"
-: "${A4NX_DECODE_MAX_ROWS=64}"
-: "${A4NX_PREFILL_ROWS=2048}"
+# Pillar 1: Standalone FITQ 1.0 (t2..t6, rot_in 128..1024, ABI v2) INT8/Hadamard routed experts
+: "${FITQ_ACT=i8}"
+: "${FITQ_DECODE_MAX_ROWS=64}"
+: "${FITQ_PREFILL_ROWS=2048}"
+: "${FITQ_DEDUP_SUH=1}"
 
 # Pillar 2: TP3 head/group + vocab padding + 3-rank P2P all-reduce + Gen4-calibrated DSpark adaptive depth
 : "${DSV41_TP_PAD_GROUPS=9}"
@@ -137,7 +138,7 @@ VLLM_DSPARK_ADAPTIVE_DEPTH="${VLLM_DSPARK_ADAPTIVE_DEPTH-/opt/vllm-ampere-next/p
 
 # Pillar 5: Fair prefill/decode chunking (V2 + OffloadingConnector compatible)
 : "${DSV41_FAIR=1}"
-: "${DSV41_FAIR_CHUNK=256}"
+: "${DSV41_FAIR_CHUNK=1024}"
 : "${DSV41_FAIR_MAX_PARTIAL_PREFILLS=2}"
 : "${VLLM_FAIR_PREFILL_SHORT_BYPASS=1}"
 
@@ -167,9 +168,11 @@ PASSTHROUGH_VARS=(
   VLLM_EXL3_HYBRID
   VLLM_EXL3_FAST_LOAD
   VLLM_EXL3_EXPERTS_CONTIGUOUS
-  A4NX_ACT
-  A4NX_DECODE_MAX_ROWS
-  A4NX_PREFILL_ROWS
+  FITQ_ACT
+  FITQ_DECODE_MAX_ROWS
+  FITQ_PREFILL_ROWS
+  FITQ_DEDUP_SUH
+  FITQ_LIB
   DSV41_TP_PAD_GROUPS
   DSV41_VOCAB_PAD
   VLLM_SM80_ALLREDUCE

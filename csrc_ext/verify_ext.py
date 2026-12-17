@@ -6,73 +6,77 @@ import torch
 
 LIB_DIR = Path("/opt/vllm-ampere-next/lib")
 
-# 1. Verify _a4nx_ds41_C.so (A4NX cb=4 + FITQ SyAv cb=5) & 0 spills on all FITQ cb=5 kernels.
-a4nx_so = LIB_DIR / "_a4nx_ds41_C.so"
-assert a4nx_so.is_file(), f"missing {a4nx_so}"
-torch.ops.load_library(str(a4nx_so))
-a4nx_ops = torch.ops._a4nx_ds41_C
+# 0. Confirm no legacy A4NX binary or symlink slipped into the image.
+assert not (LIB_DIR / "_a4nx_ds41_C.so").exists(), "legacy _a4nx_ds41_C.so must not exist"
+assert not Path("/opt/a4nx-ds41").exists(), "legacy /opt/a4nx-ds41 symlink dir must not exist"
+
+# 1. Verify _fitq_sm80_C.so (FITQ 1.0 t2..t6, rot_in 128..1024) & 0 spills.
+fitq_so = LIB_DIR / "_fitq_sm80_C.so"
+assert fitq_so.is_file(), f"missing {fitq_so}"
+torch.ops.load_library(str(fitq_so))
+fitq_ops = torch.ops._fitq_sm80_C
+assert int(fitq_ops.abi()) == 2, f"unexpected _fitq_sm80_C ABI {fitq_ops.abi()}"
+assert hasattr(fitq_ops, "moe_out")
 ws_by_inter = {}
 for inter in (512, 640, 768):
-    ws_dec = int(a4nx_ops.moe_workspace_size_decode_tc(64, 5120, inter, 6, 384))
-    ws_pre = int(a4nx_ops.moe_workspace_size_prefill(2048, 5120, inter, 6, 384))
-    assert ws_dec > 0 and ws_pre > 0, f"bad workspace for I={inter}: {ws_dec}, {ws_pre}"
-    ws_by_inter[inter] = (ws_dec, ws_pre)
+    ws = int(fitq_ops.moe_workspace_size(2048, 5120, inter, 6, 384))
+    assert 0 < ws < 75_000_000, f"unexpected workspace for I={inter}: {ws} floats"
+    ws_by_inter[inter] = ws
 
-ptxas = (LIB_DIR / "a4nx_ptxas.txt").read_text().splitlines()
-assert len(ptxas) > 1, "empty a4nx_ptxas.txt"
+ptxas = (LIB_DIR / "fitq_ptxas.txt").read_text().splitlines()
+assert len(ptxas) > 1, "empty fitq_ptxas.txt"
 
-# Identify active FITQ cb=5 kernels in a4nx_ptxas.txt across TP4 (512, 640) + TP3 (768):
-#   - Shape<K, N, N2, M2, TPW, BitsX2, TileRows, Codebook=5> with OnePlane=4
-#   - Family<Hidden, Interm, BitsX2, Limit, TileRows, Codebook=5, DownBitsX2>
-_SHAPE_RE = re.compile(
-    r"Shape<(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)>"
+_GEMM_RE = re.compile(
+    r"GemmShape<(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*([^,>]+),\s*(true|false)>"
 )
-_FAMILY_RE = re.compile(
-    r"Family<(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)>"
-)
-_ONE_PLANE_RE = re.compile(r",\s*(\d+)>\(")
-n_kernels = 0
-n_fitq_active = 0
-n_fitq_i8 = 0
-fitq_inters_seen = set()
-fitq_spills = []
-fitq_i8_max_regs = 0
+n_total = 0
+n_i8 = 0
+n_i8b = 0
+n_core = 0
+widths_seen = set()
+codes_seen = set()
+i8_spills = []
+core_spills = []
+i8b_spills = []
+i8_max_regs = 0
 for line in ptxas[1:]:
     parts = line.split("\t", 3)
     if len(parts) != 4:
         continue
     regs, st, ld, name = int(parts[0]), int(parts[1]), int(parts[2]), parts[3]
-    n_kernels += 1
-    ms = _SHAPE_RE.search(name)
-    mf = _FAMILY_RE.search(name)
-    if ms and int(ms.group(8)) == 5:
-        mp = _ONE_PLANE_RE.search(name)
-        one_plane = int(mp.group(1)) if mp else -1
-        if one_plane == 4:
-            n_fitq_active += 1
-            k_dim, n_dim = int(ms.group(1)), int(ms.group(2))
-            if k_dim in (512, 640, 768):
-                fitq_inters_seen.add(k_dim)
-            if n_dim in (512, 640, 768):
-                fitq_inters_seen.add(n_dim)
-            if "I8Shape" in name:
-                n_fitq_i8 += 1
-                fitq_i8_max_regs = max(fitq_i8_max_regs, regs)
+    n_total += 1
+    mg = _GEMM_RE.search(name)
+    if mg:
+        k_dim, n_dim = int(mg.group(1)), int(mg.group(2))
+        code_tok = mg.group(6).strip()
+        is_block = mg.group(7) == "true"
+        if k_dim in (512, 640, 768):
+            widths_seen.add(k_dim)
+        if n_dim in (512, 640, 768):
+            widths_seen.add(n_dim)
+        codes_seen.add(code_tok)
+        if is_block:
+            n_i8b += 1
             if st > 0 or ld > 0:
-                fitq_spills.append((regs, st, ld, name))
-    elif mf and int(mf.group(6)) == 5:
-        n_fitq_active += 1
-        fitq_inters_seen.add(int(mf.group(2)))
+                i8b_spills.append((regs, st, ld, name))
+        else:
+            n_i8 += 1
+            i8_max_regs = max(i8_max_regs, regs)
+            if st > 0 or ld > 0:
+                i8_spills.append((regs, st, ld, name))
+    elif "fitq::" in name:
+        n_core += 1
         if st > 0 or ld > 0:
-            fitq_spills.append((regs, st, ld, name))
+            core_spills.append((regs, st, ld, name))
 
-assert fitq_inters_seen >= {512, 640, 768}, f"missing FITQ cb=5 widths: {sorted(fitq_inters_seen)}"
-assert n_fitq_active >= 240, (
-    f"expected >=240 active FITQ cb=5 kernels across I=512/640/768, found {n_fitq_active} (total={n_kernels})"
-)
-assert n_fitq_i8 == 24, f"expected 24 FITQ cb=5 I8Shape gemm kernels (8 x 3 widths), found {n_fitq_i8}"
-assert fitq_i8_max_regs <= 128, f"FITQ cb=5 I8Shape exceeded 128 regs: {fitq_i8_max_regs}"
-assert not fitq_spills, f"NON-ZERO SPILLS in active FITQ cb=5 kernels: {fitq_spills[:5]}"
+assert widths_seen == {512, 640, 768}, f"unexpected FITQ widths: {sorted(widths_seen)}"
+assert len(codes_seen) == 7, f"expected 7 FITQ code types, found {sorted(codes_seen)}"
+assert n_i8 == 126, f"expected 126 FITQ i8 GEMM kernels (7x3x6), found {n_i8}"
+assert n_i8b == 63, f"expected 63 FITQ i8b GEMM kernels (7x3x3), found {n_i8b}"
+assert n_core == 26, f"expected 26 FITQ core kernels (incl. shared gate_up), found {n_core}"
+assert i8_max_regs <= 128, f"FITQ i8 GEMM exceeded 128 regs: {i8_max_regs}"
+assert not i8_spills, f"NON-ZERO SPILLS in FITQ i8 GEMM kernels: {i8_spills[:5]}"
+assert not core_spills, f"NON-ZERO SPILLS in FITQ core kernels: {core_spills[:5]}"
 
 # 2. Verify _mxfix_C.so (deterministic data-parallel MXFP4 Marlin MoE GEMM).
 mxfix_so = LIB_DIR / "_mxfix_C.so"
@@ -93,9 +97,9 @@ assert not lmem_hits, f"NON-ZERO LOCAL/SPILL MEM in _dsv41_mxfp4_fast_C: {lmem_h
 
 print(
     "EXT_VERIFY_OK:",
-    f"a4nx_total={n_kernels}",
-    f"fitq_cb5_active={n_fitq_active}(widths={sorted(fitq_inters_seen)},i8={n_fitq_i8},spills=0,i8_max_regs={fitq_i8_max_regs})",
-    f"ws_by_inter={ws_by_inter}",
+    f"fitq_total={n_total}(codes=7,widths={sorted(widths_seen)},i8={n_i8},i8_spills=0,i8_max_regs={i8_max_regs},"
+    f"i8b={n_i8b},i8b_spills={len(i8b_spills)},core={n_core},core_spills=0)",
+    f"ws_mib={ {k: round(v * 4 / 2**20, 1) for k, v in ws_by_inter.items()} }",
     f"mxfix_so={mxfix_so.stat().st_size}",
     f"mxfp4fast_abi={abi}(tp3+tp4,lmem_nonzero=0)",
 )

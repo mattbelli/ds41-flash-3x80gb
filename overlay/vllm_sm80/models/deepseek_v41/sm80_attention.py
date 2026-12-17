@@ -66,7 +66,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm_sm80 import capture
-from vllm_sm80.kernels.exl3.quant import set_output_dtype
+from vllm_sm80.kernels.exl3.quant import Exl3Config, set_output_dtype
 from vllm_sm80.kernels.exl3.step_phase import max_decode_query_len, prefill_step
 from vllm_sm80.layers.grouped_linear import GroupedLinearMethod
 from vllm_sm80.distributed import ce_ring_all_reduce
@@ -248,7 +248,9 @@ class DeepseekV41Sm80Indexer(DeepseekV4Indexer):
                 main_head_dim,
                 self.head_dim,
                 bias=False,
-                quant_config=quant_config,
+                quant_config=(
+                    quant_config if isinstance(quant_config, Exl3Config) else None
+                ),
                 prefix=f"{prefix}.wk",
             )
             self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
@@ -348,7 +350,11 @@ class DeepseekV41Sm80Attention(DeepseekV4Attention):
                 [c.head_dim] * (2 if c.has_gate else 1),
                 bias=False,
                 return_bias=False,
-                quant_config=vllm_config.quant_config,
+                quant_config=(
+                    vllm_config.quant_config
+                    if isinstance(vllm_config.quant_config, Exl3Config)
+                    else None
+                ),
                 disable_tp=True,
                 prefix=f"{c.prefix}.fused_wkv_wgate",
             )

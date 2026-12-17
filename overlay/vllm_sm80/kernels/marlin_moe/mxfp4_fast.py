@@ -250,10 +250,6 @@ def maybe_apply(
     act_in = cache13.reshape(-1)[: slots * N2].view(slots, N2)
     h = cache2.reshape(-1)[: slots * n_local].view(slots, n_local)
     out = cache13.reshape(-1)[: slots * K_HIDDEN].view(slots, K_HIDDEN)
-    if os.environ.get("VLLM_DSPARK_ADAPTIVE_DEPTH", ""):
-        # Masked verify rows (topk_ids == -1) are skipped by det_align + w2;
-        # zero `out` so masked rows produce exact 0.0 (matching FITQ moe_prefill).
-        out.zero_()
     tw = topk_weights.view(-1)
     s13, s2 = w1_scale.view(torch.uint8), w2_scale.view(torch.uint8)
     try:
@@ -280,6 +276,11 @@ def maybe_apply(
         experts.activation(
             activation, h, act_in, topk_ids=topk_ids, expert_map=expert_map
         )
+        if os.environ.get("VLLM_DSPARK_ADAPTIVE_DEPTH", ""):
+            # Masked verify rows (topk_ids == -1) are skipped by det_align + w2;
+            # zero `out` AFTER activation (act_in aliases out on cache13, so
+            # zeroing before ksum was clobbered by uninitialized writes).
+            out.zero_()
         o.gemm(
             h,
             w2,

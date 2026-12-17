@@ -1155,10 +1155,14 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         )
         max_rows = dispatched_rows(prepare, self.moe)
         codebooks = {proj[3] for expert in metadata for proj in expert}
-        if codebooks & {4, 5}:
-            from vllm_sm80.kernels.exl3 import a4nx_fitq
+        if 4 in codebooks:
+            raise ValueError(
+                f"Legacy A4NX (codebook 4) is no longer supported in {self.prefix}"
+            )
+        if codebooks & {5}:
+            from vllm_sm80.kernels.fitq import moe as fitq_moe
 
-            a4nx_state = a4nx_fitq.build_state(
+            fitq_state = fitq_moe.build_state(
                 prefix=self.prefix,
                 layer=layer,
                 metadata=metadata,
@@ -1177,7 +1181,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 0,
                 max_rows,
                 swiglu_limit=self.swiglu_limit,
-                a4nx_state=a4nx_state,
+                fitq_state=fitq_state,
             )
             self.moe_kernel = mk.FusedMoEKernel(prepare, experts)
             return
@@ -1643,10 +1647,10 @@ class Exl3Experts(mk.FusedMoEExpertsModular):
         prefill_v2_bits_x2=0,
         prefill_v2_decode_len=0,
         swiglu_limit=0.0,
-        a4nx_state=None,
+        fitq_state=None,
     ):
         super().__init__(moe, quant)
-        self.a4nx_state = a4nx_state
+        self.fitq_state = fitq_state
         self.intermediate_size = intermediate_size
         self.expert_map = expert_map
         self.workspace_elements = workspace
@@ -1770,11 +1774,11 @@ class Exl3Experts(mk.FusedMoEExpertsModular):
             or a2_scale is not None
         ):
             raise ValueError("EXL3 MoE requires unquantized, unweighted BF16 inputs")
-        if self.a4nx_state is not None:
-            from vllm_sm80.kernels.exl3 import a4nx_fitq
+        if self.fitq_state is not None:
+            from vllm_sm80.kernels.fitq import moe as fitq_moe
 
-            a4nx_fitq.launch(
-                self.a4nx_state,
+            fitq_moe.launch(
+                self.fitq_state,
                 hidden_states,
                 topk_ids,
                 topk_weights,

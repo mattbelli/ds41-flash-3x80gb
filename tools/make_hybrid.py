@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Assemble the zero-copy 3x80GB hybrid checkpoint directory using relative symlinks.
 
-Presets (--preset, or legacy positional arg):
-  hyb6mx-14t3    (v3 default): 6 MXFP4 [9,24,25,26,28,29] + 14 FITQ t3 [21,22,23,27,30-39] + 20 FITQ 2.5d3.0
+Presets (--preset, or positional arg):
+  hyb6mx-14t3    (default)   : 6 MXFP4 [9,24,25,26,28,29] + 14 FITQ t3 [21,22,23,27,30-39] + 20 FITQ 2.5d3.0
   hyb6mx-dropL35 (max KV)    : 6 MXFP4 [9,24,25,26,28,29] + 10 FITQ t3 [22,27,30,31,32,35-39] + 24 FITQ 2.5d3.0
-  r1-fitq33      (v2 classic): 7 MXFP4 [9,24,25,26,28,29,35] + 6 FITQ t3 [22,27,36-39] + 27 FITQ 2.5d3.0
+  r1-fitq33      (classic)   : 7 MXFP4 [9,24,25,26,28,29,35] + 6 FITQ t3 [22,27,36-39] + 27 FITQ 2.5d3.0
   all40-t3       (pure 3.0)  : 0 MXFP4 + 40 FITQ t3 [0-39]
-  r1-all-tc      (legacy v1) : 7 MXFP4 [9,24,25,26,28,29,35] + 6 A4NX 3.0 [22,27,36-39] + 27 A4NX 2.5d3.0
 
 Also accepts custom mixes via --mxfp4 and --t3 (remaining trunk layers use FITQ t2p5dt3).
-Validates every shard header, marker count (1152/layer) and marker int32 value, projection
-trellis widths, and MXFP4 tensor counts before writing config.json, quantization_config.json,
-and model.safetensors.index.json.
+Validates every shard header, marker count (1152/layer) and FITQ marker int32 value (0x46495451),
+projection trellis widths, and MXFP4 tensor counts before writing config.json,
+quantization_config.json, and model.safetensors.index.json. Both canonical ``.fitq`` and legacy
+``.a4nx`` marker tensor suffixes are accepted as long as the int32 marker is ``0x46495451``.
 
 Usage:
   make_hybrid.py MODELS_DIR QUANTIZATION_CONFIG_JSON [--preset hyb6mx-14t3]
-  make_hybrid.py MODELS_DIR QUANTIZATION_CONFIG_JSON [hyb6mx-14t3|hyb6mx-dropL35|r1-fitq33|all40-t3|r1-all-tc|fitq|a4nx]
+  make_hybrid.py MODELS_DIR QUANTIZATION_CONFIG_JSON [hyb6mx-14t3|hyb6mx-dropL35|r1-fitq33|all40-t3]
 """
 import argparse
 import json
@@ -27,33 +27,26 @@ import sys
 
 PRESETS = {
     "hyb6mx-14t3": {
-        "fmt": "fitq",
         "mxfp4": [9, 24, 25, 26, 28, 29],
         "t3": [21, 22, 23, 27, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
     },
     "hyb6mx-dropL35": {
-        "fmt": "fitq",
         "mxfp4": [9, 24, 25, 26, 28, 29],
         "t3": [22, 27, 30, 31, 32, 35, 36, 37, 38, 39],
     },
     "r1-fitq33": {
-        "fmt": "fitq",
         "mxfp4": [9, 24, 25, 26, 28, 29, 35],
         "t3": [22, 27, 36, 37, 38, 39],
     },
     "all40-t3": {
-        "fmt": "fitq",
         "mxfp4": [],
         "t3": list(range(40)),
     },
-    "r1-all-tc": {
-        "fmt": "a4nx",
-        "mxfp4": [9, 24, 25, 26, 28, 29, 35],
-        "t3": [22, 27, 36, 37, 38, 39],
-    },
 }
-ALIASES = {"fitq": "r1-fitq33", "a4nx": "r1-all-tc"}
-MARKER_BY_FMT = {"fitq": 1179210833, "a4nx": -2082680531}
+ALIASES = {"fitq": "r1-fitq33"}
+REMOVED_A4NX = {"r1-all-tc", "a4nx"}
+FITQ_MARKER = 0x46495451  # 1179210833 ("FITQ")
+MARKER_SUFFIXES = (".fitq", ".a4nx")
 
 
 def parse_layers(spec: str) -> list[int]:
@@ -78,7 +71,7 @@ def read_hdr_and_marker(path: str) -> tuple[dict, int | None]:
         data_start = 8 + n
         first_marker = None
         for k, meta in hdr.items():
-            if k.endswith(".a4nx"):
+            if k.endswith(MARKER_SUFFIXES):
                 off0, off1 = meta["data_offsets"]
                 assert off1 - off0 == 4, (path, k, meta)
                 f.seek(data_start + off0)
@@ -91,7 +84,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("models_dir")
     ap.add_argument("qcfg_path")
-    ap.add_argument("mode_pos", nargs="?", default=None, help="optional preset or legacy format (fitq|a4nx)")
+    ap.add_argument("mode_pos", nargs="?", default=None, help="optional preset name")
     ap.add_argument("--preset", default=None, help="preset name: " + ", ".join(PRESETS))
     ap.add_argument("--mxfp4", default=None, help="custom override: comma/range list of native MXFP4 layers")
     ap.add_argument("--t3", default=None, help="custom override: comma/range list of uniform 3.0 layers")
@@ -99,14 +92,23 @@ def main() -> None:
 
     preset_name = args.preset or args.mode_pos or os.environ.get("WEIGHT_PRESET")
     if not preset_name:
-        wf = os.environ.get("WEIGHT_FORMAT", "")
-        preset_name = "r1-all-tc" if wf == "a4nx" else "hyb6mx-14t3"
+        if os.environ.get("WEIGHT_FORMAT", "") == "a4nx":
+            sys.exit(
+                "ERROR: legacy A4NX (WEIGHT_FORMAT=a4nx) was removed in v5; "
+                f"use a FITQ 1.0 preset ({', '.join(PRESETS)})"
+            )
+        preset_name = "hyb6mx-14t3"
+    if preset_name in REMOVED_A4NX:
+        sys.exit(
+            f"ERROR: legacy A4NX preset {preset_name!r} was removed in v5; "
+            f"use a FITQ 1.0 preset ({', '.join(PRESETS)})"
+        )
     preset_name = ALIASES.get(preset_name, preset_name)
     if preset_name not in PRESETS:
-        sys.exit(f"ERROR: unknown preset {preset_name!r}; expected one of {', '.join(PRESETS)} (or fitq|a4nx)")
+        sys.exit(f"ERROR: unknown preset {preset_name!r}; expected one of {', '.join(PRESETS)}")
 
     p = PRESETS[preset_name]
-    fmt = p["fmt"]
+    fmt = "fitq"
     mxfp4_layers = parse_layers(args.mxfp4) if args.mxfp4 is not None else list(p["mxfp4"])
     t3_layers = set(parse_layers(args.t3)) if args.t3 is not None else set(p["t3"])
     mx_set = set(mxfp4_layers)
@@ -115,7 +117,7 @@ def main() -> None:
 
     m_dir = os.path.abspath(args.models_dir)
     qcfg_path = os.path.abspath(args.qcfg_path)
-    shard_dir = "DeepSeek-V4.1-Flash-1017-FITQ-shards" if fmt == "fitq" else "DeepSeek-V4.1-Flash-1017-A4NX-shards"
+    shard_dir = "DeepSeek-V4.1-Flash-1017-FITQ-shards"
     off_dir = "DeepSeek-V4.1-Flash-1017-official"
     out = os.path.join(m_dir, "DeepSeek-V4.1-Flash-1017-hybrid")
 
@@ -164,24 +166,22 @@ def main() -> None:
 
     # Validate and link all quantized routed-expert shards
     sh_abs = os.path.join(m_dir, shard_dir)
-    exp_marker = MARKER_BY_FMT[fmt]
     for L in range(40):
         if L in mx_set:
             continue
         is_30 = L in t3_layers
-        if fmt == "fitq":
-            fname = f"L{L:02d}-fitq-{'t3' if is_30 else 't2p5dt3'}.safetensors"
-        else:
-            fname = f"L{L:02d}-{'3.0' if is_30 else '2.5d3.0'}.safetensors"
+        fname = f"L{L:02d}-fitq-{'t3' if is_30 else 't2p5dt3'}.safetensors"
         fpath = os.path.join(sh_abs, fname)
-        assert os.path.exists(fpath), f"missing {fmt.upper()} shard {fpath}"
+        assert os.path.exists(fpath), f"missing FITQ shard {fpath}"
         hdr, marker_val = read_hdr_and_marker(fpath)
         meta = hdr.pop("__metadata__", {}) or {}
         assert "FIXTURE" not in str(meta), f"refusing fixture shard {fpath}"
-        assert marker_val == exp_marker, f"{fpath}: marker {marker_val} != expected {exp_marker} ({fmt})"
+        assert marker_val == FITQ_MARKER, (
+            f"{fpath}: marker {marker_val} != expected 0x{FITQ_MARKER:08x} (FITQ 1.0)"
+        )
         names = list(hdr)
         assert len(names) == 384 * 3 * 4 and all(lay_of(k) == L for k in names), (fpath, len(names))
-        assert sum(k.endswith(".a4nx") for k in names) == 1152, f"missing .a4nx markers in {fpath}"
+        assert sum(k.endswith(MARKER_SUFFIXES) for k in names) == 1152, f"missing FITQ markers in {fpath}"
         gu, dn = (3.0, 3.0) if is_30 else (2.5, 3.0)
         assert {tuple(hdr[k]["shape"])[2] for k in names if k.endswith(".trellis") and ".w2." not in k} == {int(16 * gu)}
         assert {tuple(hdr[k]["shape"])[2] for k in names if k.endswith(".trellis") and ".w2." in k} == {int(16 * dn)}

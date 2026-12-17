@@ -87,7 +87,7 @@ def _dsv41_scope_rules(
     config: dict[str, Any], secondary_name: str
 ) -> tuple[tuple[re.Pattern, str], ...]:
     """Build exact per-module rules for a ``dsv41_main_routed_experts_only``
-    hybrid checkpoint (e.g. hyb6mx-14t3: 34 FITQ/A4NX routed expert layers +
+    hybrid checkpoint (e.g. hyb6mx-14t3: 34 FITQ routed expert layers +
     6 MXFP4 source expert layers + DSpark MXFP4 experts + MXFP8 dense + BF16
     embed/head/vision/aligner/compressor/indexer.wk/gate)."""
     rules: list[tuple[re.Pattern, str]] = []

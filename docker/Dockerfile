@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Reproducible standalone v4 V2 engine image for DeepSeek-V4.1-Flash-1017 on 3x 80 GB sm_80 (TP3).
+# Reproducible standalone v5 V2 engine image for DeepSeek-V4.1-Flash on 3x 80 GB sm_80 (TP3).
 #
 # Built 100% from public Docker Hub + pinned public GitHub commits (zero GPU required during build):
 #   - Base: vllm/vllm-openai:v0.35.0-x86_64
@@ -7,9 +7,9 @@
 #   - Ampere sm_80 plugin: Morrowmake vllm-sm80 (kp/plugin-937ab3837e, 8b9ac040c) + _exl3_C & _ampere_marlin_C
 #   - LMCache 0.5.9 + sliding-window block rounding patch + native V2 OffloadingConnector
 #   - Compiled sm_80 extensions (csrc_ext/):
-#       1. _a4nx_ds41_C.so             (FITQ 1.0 SyAv cb=5 + A4NX cb=4 INT8/H128 MoE kernels, 0 spills)
-#       2. _mxfix_C.so                 (Deterministic data-parallel MXFP4 Marlin MoE GEMM, -DMXFIX_DP)
-#       3. _dsv41_mxfp4_fast_C.abi3.so (Fast deterministic MXFP4 decode GEMM + ksum for TP3/TP4)
+#       1. _mxfix_C.so                 (Deterministic data-parallel MXFP4 Marlin MoE GEMM, -DMXFIX_DP)
+#       2. _dsv41_mxfp4_fast_C.abi3.so (Fast deterministic MXFP4 decode GEMM + ksum for TP3/TP4)
+#       3. _fitq_sm80_C.so             (Standalone FITQ 1.0 t2..t6, rot_in 128..1024 MoE kernels, ABI v2, 0 i8 spills)
 #   - Python V2/TP3 overlay (overlay/): TP3 head/vocab padding, cut-through ring3/kPair/CeRing(3) all-reduce,
 #     FP8 GEMV dense linear, vision host offload, fair prefill/decode chunking, and fixed DSpark adaptive depth.
 
@@ -122,7 +122,7 @@ RUN set -eu; \
     rm -f /tmp/cudastub/libcuda.so.1 /tmp/verify_base.py && rmdir /tmp/cudastub
 
 # ------------------------------------------------------------------------------
-# Stage 4: Compile DS4.1 sm_80 CUDA extensions (_a4nx_ds41_C, _mxfix_C, _dsv41_mxfp4_fast_C).
+# Stage 4: Compile DS4.1 sm_80 CUDA extensions (_mxfix_C, _dsv41_mxfp4_fast_C, _fitq_sm80_C).
 FROM base AS ext-builder
 ARG MAX_JOBS
 ENV CUDA_VISIBLE_DEVICES="" \
@@ -135,24 +135,14 @@ RUN set -eu; \
     mkdir -p /tmp/cudastub /opt/vllm-ampere-next/lib /opt/vllm-ampere-next/licenses; \
     ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cudastub/libcuda.so.1
 
-# 1. A4NX cb=4 + FITQ 1.0 SyAv cb=5 INT8/H128 MoE kernels
-COPY csrc_ext/a4nx /build/csrc_ext/a4nx
-RUN set -eu; \
-    LD_LIBRARY_PATH="/tmp/cudastub:${LD_LIBRARY_PATH:-}" \
-      python3 a4nx/build_a4nx.py --out /tmp/out-a4nx --build-dir /tmp/build-a4nx; \
-    cp -v /tmp/out-a4nx/_a4nx_ds41_C.so /opt/vllm-ampere-next/lib/_a4nx_ds41_C.so; \
-    cp -v /tmp/out-a4nx/ptxas.txt /opt/vllm-ampere-next/lib/a4nx_ptxas.txt; \
-    cp -v a4nx/LICENSE /opt/vllm-ampere-next/licenses/a4nx.LICENSE; \
-    cp -v a4nx/NOTICE.upstream /opt/vllm-ampere-next/licenses/a4nx.NOTICE.upstream
-
-# 2. Deterministic data-parallel MXFP4 Marlin MoE GEMM (-DMXFIX_DP)
+# 1. Deterministic data-parallel MXFP4 Marlin MoE GEMM (-DMXFIX_DP)
 COPY csrc_ext/mxfix /build/csrc_ext/mxfix
 RUN set -eu; \
     LD_LIBRARY_PATH="/tmp/cudastub:${LD_LIBRARY_PATH:-}" \
       python3 mxfix/build.py --out /tmp/out-mxfix --build-dir /tmp/build-mxfix; \
     cp -v /tmp/out-mxfix/_mxfix_C.so /opt/vllm-ampere-next/lib/_mxfix_C.so
 
-# 3. Fast deterministic MXFP4 MoE decode GEMM + ksum for TP3/TP4
+# 2. Fast deterministic MXFP4 MoE decode GEMM + ksum for TP3/TP4
 COPY csrc_ext/mxfp4fast /build/csrc_ext/mxfp4fast
 RUN set -eu; \
     LD_LIBRARY_PATH="/tmp/cudastub:${LD_LIBRARY_PATH:-}" \
@@ -161,6 +151,16 @@ RUN set -eu; \
     cp -v /tmp/out-mxfp4fast/resources.txt /opt/vllm-ampere-next/lib/mxfp4fast_resources.txt; \
     cp -v mxfp4fast/csrc/LICENSE /opt/vllm-ampere-next/licenses/mxfp4fast.LICENSE
 
+# 3. Standalone FITQ 1.0 (t2..t6, rot_in 128..1024) MoE kernels
+COPY csrc_ext/fitq /build/csrc_ext/fitq
+RUN set -eu; \
+    LD_LIBRARY_PATH="/tmp/cudastub:${LD_LIBRARY_PATH:-}" \
+      python3 fitq/build_fitq.py --out /tmp/out-fitq --build-dir /tmp/build-fitq; \
+    cp -v /tmp/out-fitq/_fitq_sm80_C.so /opt/vllm-ampere-next/lib/_fitq_sm80_C.so; \
+    cp -v /tmp/out-fitq/ptxas.txt /opt/vllm-ampere-next/lib/fitq_ptxas.txt; \
+    cp -v fitq/LICENSE /opt/vllm-ampere-next/licenses/fitq.LICENSE; \
+    cp -v fitq/NOTICE.upstream /opt/vllm-ampere-next/licenses/fitq.NOTICE.upstream
+
 # ------------------------------------------------------------------------------
 # Stage 5: Final clean runtime image with compiled extensions, TP3 profiles, and Python overlay.
 FROM base AS final
@@ -168,8 +168,7 @@ COPY --from=ext-builder /opt/vllm-ampere-next /opt/vllm-ampere-next
 COPY csrc_ext/verify_ext.py /tmp/verify_ext.py
 
 RUN set -eu; \
-    mkdir -p /opt/a4nx-ds41/lib /opt/mxfix /opt/dsv41-mxfp4-fast /tmp/cudastub; \
-    ln -sf /opt/vllm-ampere-next/lib/_a4nx_ds41_C.so /opt/a4nx-ds41/lib/_a4nx_ds41_C.so; \
+    mkdir -p /opt/mxfix /opt/dsv41-mxfp4-fast /tmp/cudastub; \
     ln -sf /opt/vllm-ampere-next/lib/_mxfix_C.so /opt/mxfix/_mxfix_C.so; \
     ln -sf /opt/vllm-ampere-next/lib/_dsv41_mxfp4_fast_C.abi3.so /opt/dsv41-mxfp4-fast/_dsv41_mxfp4_fast_C.abi3.so; \
     ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cudastub/libcuda.so.1; \

@@ -30,7 +30,9 @@ from vllm.tracing import instrument
 
 logger = init_logger(__name__)
 
-PACKED_SUFFIXES = (".trellis", ".suh", ".svh", ".mcg", ".mul1", ".a4nx")
+# `.a4nx` is accepted strictly as a read-only suffix alias for legacy FITQ 1.0
+# shards when its I32 marker is 0x46495451 (enforced in utils.py).
+PACKED_SUFFIXES = (".trellis", ".suh", ".svh", ".mcg", ".mul1", ".fitq", ".a4nx")
 
 
 class Exl3ModelLoader(DefaultModelLoader):
@@ -257,6 +259,7 @@ def load_exl3_weights(model: torch.nn.Module, model_config) -> set[str]:
                 loaded.update(f"{name}.{key}" for key, _ in module.named_parameters())
 
         with routed_experts_hidden(modules) if fast else nullcontext():
+            plain_items = []
             for name, header in manifest.tensors.items():
                 if name in ledger.entries:
                     continue
@@ -264,16 +267,37 @@ def load_exl3_weights(model: torch.nn.Module, model_config) -> set[str]:
                     raise ValueError(
                         f"EXL3 packed tensor has no runtime owner: {name}"
                     )
-                tensor = files[header.path].get_tensor(name)
-                consumed = model.load_weights(iter([(name, tensor)]))
+                plain_items.append((name, header))
+            if fast and plain_items:
+                # Stream all plain tensors in a single model.load_weights() call
+                # instead of N one-tensor calls (avoids O(N * num_params) walks
+                # when loading 32+ MXFP4 hybrid layers with ~75K plain tensors).
+                def _plain_iter():
+                    for name, header in plain_items:
+                        yield name, files[header.path].get_tensor(name)
+                        if readahead is not None:
+                            readahead.loaded()
+
+                consumed = model.load_weights(_plain_iter())
                 if not consumed:
                     raise ValueError(
-                        f"EXL3 plain tensor has no runtime owner: {name}"
+                        f"EXL3 plain tensors ({len(plain_items)}) had no runtime owner"
                     )
                 loaded.update(consumed)
-                ledger.mark(name, "consumed", ",".join(sorted(consumed)))
-                if readahead is not None:
-                    readahead.loaded()
+                for name, _ in plain_items:
+                    ledger.mark(name, "consumed", "batched_plain")
+            else:
+                for name, header in plain_items:
+                    tensor = files[header.path].get_tensor(name)
+                    consumed = model.load_weights(iter([(name, tensor)]))
+                    if not consumed:
+                        raise ValueError(
+                            f"EXL3 plain tensor has no runtime owner: {name}"
+                        )
+                    loaded.update(consumed)
+                    ledger.mark(name, "consumed", ",".join(sorted(consumed)))
+                    if readahead is not None:
+                        readahead.loaded()
         ledger.finish()
     missing = {
         name
